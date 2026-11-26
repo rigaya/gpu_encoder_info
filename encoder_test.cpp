@@ -19,8 +19,8 @@ using Json = nlohmann::json;
 namespace fs = std::filesystem;
 
 constexpr std::array<const char*, 3> codecs = {"h264", "hevc", "av1"};
-constexpr int width = 320;
-constexpr int height = 240;
+constexpr int width = 1280;
+constexpr int height = 720;
 constexpr int frame_count = 4;
 #ifdef _WIN32
 constexpr const char* null_device = "NUL";
@@ -109,15 +109,20 @@ struct Selection {
     Json index;
     Json error;
     std::string_view name{};
+    const Json* device = nullptr;
 };
 
 Selection select_device(const ProbeResult& probe, const Identity& target,
-                        const std::vector<Identity>& known) {
+                        const std::vector<Identity>& known, bool encode_test) {
     if (!probe.failure.is_null()) return {nullptr, probe.failure};
     const auto& listing = probe.terminal.at("devices");
+    const auto visible = [&](const Json& row) {
+        return !encode_test || row.value("encode_test_visible", Json(true)) != false;
+    };
     const Json* matched = nullptr;
     bool unknown = !target.bdf && !target.luid;
     for (const auto& candidate : listing) {
+        if (!visible(candidate)) continue;
         const auto id = identity(candidate);
         const auto match = compare(target, id);
         unknown |= match == Match::unknown;
@@ -139,11 +144,11 @@ Selection select_device(const ProbeResult& probe, const Identity& target,
     const auto& index = matched->at("encoder_device_index");
     if (index.get<uint64_t>() > static_cast<uint64_t>((std::numeric_limits<int>::max)()) ||
         std::count_if(listing.begin(), listing.end(), [&](const Json& row) {
-            return row.at("encoder_device_index") == index;
+            return visible(row) && row.at("encoder_device_index") == index;
         }) != 1) {
         return {nullptr, failure("identity_unavailable", "Could not find a unique probe device index.")};
     }
-    return {index, nullptr, text_value(*matched, "name")};
+    return {index, nullptr, text_value(*matched, "name"), matched};
 }
 
 std::vector<std::string> report_args(const Encoder& encoder, const char* backend, const Json& index,
@@ -153,7 +158,7 @@ std::vector<std::string> report_args(const Encoder& encoder, const char* backend
         args.insert(args.end(), {"--backend", backend});
     }
     args.insert(args.end(), {
-        "-c", codec, "--raw", "--input-csp", "nv12", "--input-res", "320x240",
+        "-c", codec, "--raw", "--input-csp", "nv12", "--input-res", std::to_string(width) + "x" + std::to_string(height),
         "--fps", "30", "-i", "-", "-o", null_device, "--output-format", "raw"
     });
     return args;
@@ -228,17 +233,54 @@ Trial observe(const ProbeResult& result, const Encoder& encoder, std::string_vie
     return trial;
 }
 
+Json backend_result(const Selection& selection) {
+    return {
+        {"status", text_value(selection.error, "reason") == "identity_unavailable" ? "unverified" : "failed"},
+        {"target_verified", false}, {"encoder_device_index", selection.index},
+        {"codecs", Json::object()}, {"failure", selection.error}, {"details", Json::object()}
+    };
+}
+
+Json query_backend(const Selection& selection) {
+    auto result = backend_result(selection);
+    if (!selection.device) return result;
+
+    result["target_verified"] = true;
+    const auto encode = selection.device->find("encode");
+    const auto query_failure = selection.device->find("encode_failure");
+    const auto reason = query_failure != selection.device->end() && query_failure->is_object()
+        ? text_value(*query_failure, "reason") : std::string_view{};
+    bool supported = false;
+    for (const auto* codec : codecs) {
+        Json availability;
+        if (encode != selection.device->end() && encode->is_object()) {
+            availability = encode->value(codec, Json());
+        }
+        Json error;
+        if (availability.is_boolean()) {
+            const bool available = availability.get<bool>();
+            supported |= available;
+            result["codecs"][codec] = available ? "supported" : "unsupported_codec";
+        } else {
+            error = reason.empty()
+                ? failure("protocol_error", "The probe did not report this codec's capability.") : *query_failure;
+            result["failure"] = error;
+            result["codecs"][codec] = error.at("reason");
+        }
+        result["details"][codec] = {{"target_verified", true}, {"failure", std::move(error)}};
+    }
+    if (supported) {
+        result["status"] = result.at("failure").is_null() ? "available" : "partial";
+        result["failure"] = nullptr;
+    }
+    return result;
+}
+
 Json run_backend(const fs::path& path, const Encoder& encoder, const char* backend,
                  const Selection& selection, const Identity& target, const std::vector<Identity>& known,
                  std::string_view input, std::chrono::milliseconds timeout) {
-    Json aggregate = {
-        {"status", "failed"}, {"target_verified", false}, {"encoder_device_index", selection.index},
-        {"codecs", Json::object()}, {"failure", selection.error}, {"details", Json::object()}
-    };
-    if (selection.index.is_null()) {
-        if (text_value(selection.error, "reason") == "identity_unavailable") aggregate["status"] = "unverified";
-        return aggregate;
-    }
+    auto aggregate = backend_result(selection);
+    if (selection.index.is_null()) return aggregate;
 
     bool verified = false;
     bool encoded = false;
@@ -304,12 +346,12 @@ Selection auto_selection(const std::vector<Selection>& selections,
 
 }
 
-void test_encoders(Json& gpus, Json& probe_devices, const fs::path& probeDir, std::chrono::milliseconds timeout) {
+void test_encoders(Json& gpus, Json& probe_devices, const fs::path& probeDir, std::chrono::milliseconds timeout, bool encode_test) {
     if (gpus.empty()) return;
     std::vector<Identity> known;
     known.reserve(gpus.size());
     for (const auto& gpu : gpus) known.push_back(identity(gpu.at("identity")));
-    const auto input = nv12_input();
+    const auto input = encode_test ? nv12_input() : std::string{};
 
     // 一覧は診断子とバックエンドの組み合わせごとに一度だけ取得する。
     std::map<std::pair<std::string, std::string>, ProbeResult> cache;
@@ -337,19 +379,32 @@ void test_encoders(Json& gpus, Json& probe_devices, const fs::path& probeDir, st
                 const auto& listing = it->second;
                 auto selection = !listing.terminal.is_null() && listing.terminal.at("backend") != backend
                     ? Selection{nullptr, failure("protocol_error", "The device list has an unexpected backend.")}
-                    : select_device(listing, known[i], known);
+                    : select_device(listing, known[i], known, encode_test);
                 // PCI IDだけの表示名は、一意に照合できた子の最初の有効な名前で補う。
                 if (text_value(gpu, "name_source") == "pci_id" && !selection.name.empty()) {
                     gpu["name"] = selection.name;
                     gpu["name_source"] = encoder.name;
                 }
-                listings.push_back(&listing);
-                selections.push_back(std::move(selection));
-                backends[backend] = run_backend(path, encoder, backend, selections.back(), known[i], known, input, timeout);
+                if (encode_test) {
+                    listings.push_back(&listing);
+                    selections.push_back(std::move(selection));
+                    backends[backend] = run_backend(path, encoder, backend, selections.back(), known[i], known, input, timeout);
+                } else {
+                    backends[backend] = query_backend(selection);
+                }
             }
 
             summary = {{"status", backends.at(encoder.backends.front()).at("status")}, {"backends", std::move(backends)}};
-            if (encoder.backends.size() > 1) {
+            if (!encode_test) {
+                // 既定の照会は各明示バックエンドの結果を表示し、autoの選択は推測しない。
+                const auto& results = summary.at("backends");
+                for (const auto* status : {"available", "partial", "failed", "unverified"}) {
+                    if (std::any_of(results.begin(), results.end(), [&](const Json& result) { return result.at("status") == status; })) {
+                        summary["status"] = status;
+                        break;
+                    }
+                }
+            } else if (encoder.backends.size() > 1) {
                 const auto selection = auto_selection(selections, listings, known[i]);
                 auto result = run_backend(path, encoder, "auto", selection, known[i], known, input, timeout);
                 Json selected = Json::object();

@@ -27,6 +27,7 @@ bool write_text(FILE* stream, tstring_view text) {
 struct Options {
     bool json_output = false;
     bool inventory_only = false;
+    bool encode_test = false;
     bool help = false;
     bool version = false;
     fs::path probe_dir;
@@ -44,6 +45,8 @@ bool parse(int argc, TCHAR** argv, Options& options) {
             options.json_output = true;
         } else if (arg == _T("--inventory-only")) {
             options.inventory_only = true;
+        } else if (arg == _T("--encode-test")) {
+            options.encode_test = true;
         } else if (arg == _T("--version")) {
             options.version = true;
         } else if (arg == _T("--help") || arg == _T("-h")) {
@@ -111,7 +114,7 @@ const TCHAR* status_label(std::string_view status) {
 tstring reason_label(std::string_view reason) {
     static constexpr std::pair<std::string_view, tstring_view> labels[] = {
         {"available", _T("available")}, {"partial", _T("partial")}, {"failed", _T("failed")}, {"unverified", _T("unverified")},
-        {"encoded", _T("encoded")}, {"not_applicable", _T("n/a")}, {"not_tested", _T("not tested")},
+        {"encoded", _T("encoded")}, {"supported", _T("supported")}, {"not_applicable", _T("n/a")}, {"not_tested", _T("not tested")},
         {"unsupported_codec", _T("unsupported")}, {"backend_not_built", _T("backend not built")},
         {"library_missing", _T("library missing")}, {"library_load_failed", _T("library load failed")},
         {"symbol_missing", _T("symbol missing")}, {"driver_api_mismatch", _T("driver API mismatch")},
@@ -191,7 +194,8 @@ void print_codec_results(tostream& out, const json& backend, tstring_view contin
             const auto& code = status->get_ref<const std::string&>();
             const json detail = details != backend.end() ? details->value(codec[0], json::object()) : json::object();
             tstring label = from_utf8(codec[1]);
-            if (code != "encoded") {
+            const bool success = code == "encoded" || code == "supported";
+            if (!success) {
                 label += _T(" ") + describe_failure(code, detail.value("failure", json(nullptr)));
             }
             if (automatic && shared_backend.empty()) {
@@ -204,7 +208,7 @@ void print_codec_results(tostream& out, const json& backend, tstring_view contin
             if (warnings != detail.end() && !warnings->empty()) {
                 label += _T(" (warnings)");
             }
-            if (code == "encoded") {
+            if (success) {
                 out << (printed_success ? _T(" / ") : _T("  ")) << label;
                 printed_success = true;
             } else {
@@ -261,7 +265,7 @@ int run(int argc, TCHAR** argv) {
     Options options;
     if (!parse(argc, argv, options)) return 2;
     if (options.help) {
-        write_text(stdout, _T("Usage: gpu_encoder_info [--inventory-only] [--json] [--timeout SECONDS] [--version]\n"));
+        write_text(stdout, _T("Usage: gpu_encoder_info [--inventory-only] [--json] [--encode-test] [--timeout SECONDS] [--version]\n"));
         return 0;
     }
 
@@ -311,7 +315,7 @@ int run(int argc, TCHAR** argv) {
     if (!options.inventory_only && status != "failed" && !gpus.empty()) {
         const auto test_start = Clock::now();
         try {
-            test_encoders(gpus, probe_devices, probe_dir, options.timeout);
+            test_encoders(gpus, probe_devices, probe_dir, options.timeout, options.encode_test);
         } catch (const std::exception& error) {
             test_error = true;
             diagnostics.push_back({{"source", "encoder_test"}, {"reason", "test_failed"},

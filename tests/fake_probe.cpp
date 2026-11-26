@@ -26,7 +26,7 @@ namespace {
 using nlohmann::json;
 namespace fs = std::filesystem;
 
-constexpr size_t frame_size = 320 * 240 * 3 / 2;
+constexpr size_t frame_size = 1280 * 720 * 3 / 2;
 constexpr size_t frame_count = 4;
 
 void send(json row) {
@@ -117,6 +117,9 @@ int entry(int argc, char** argv) {
         for (const auto& target : targets) {
             if (!target.value("list", true)) continue;
             auto row = device(target, device_index(target, backend));
+            row["encode"] = target.value("encode", json{{"h264", true}, {"hevc", true}, {"av1", false}});
+            row["encode_failure"] = row["encode"].is_null() ? failure("session_open_failed") : json(nullptr);
+            if (target.contains("encode_test_visible")) row["encode_test_visible"] = target.at("encode_test_visible");
             if (probe.value("identity_unavailable", false)) {
                 row["pci_bdf"] = nullptr;
                 row["luid"] = nullptr;

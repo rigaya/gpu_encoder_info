@@ -74,8 +74,9 @@ def check_timing(report, entries, inventory_only):
             trials.append(result["auto_result"])
         for trial in trials:
             for details in trial["details"].values():
-                assert milliseconds(details["elapsed_ms"]) <= tests, details
-                reports += 1
+                if "elapsed_ms" in details:
+                    assert milliseconds(details["elapsed_ms"]) <= tests, details
+                    reports += 1
     assert reports == sum(entry["event"] == "report" for entry in entries), report
 
     listed = {
@@ -106,7 +107,7 @@ def check_calls(entries, windows):
         elif event == "report":
             required = {
                 "--input-csp": "nv12",
-                "--input-res": "320x240",
+                "--input-res": "1280x720",
                 "--fps": "30",
                 "-i": "-",
                 "-o": "NUL" if windows else "/dev/null",
@@ -126,7 +127,7 @@ def check_calls(entries, windows):
                 assert identifier not in sequence, entries
                 sequence.append(identifier)
             payload = entry["input"]
-            assert payload["bytes"] == 320 * 240 * 3 // 2 * 4 and payload["varied"], entry
+            assert payload["bytes"] == 1280 * 720 * 3 // 2 * 4 and payload["varied"], entry
             sizes.add(payload["fingerprint"])
             assert entry["process"] not in processes, entry
             processes.add(entry["process"])
@@ -145,7 +146,8 @@ def create_sysfs(sysfs, gpu_rows):
             (node / field).write_text(f"0x{value:x}\n", encoding="ascii")
 
 
-def execute(parent, fake, runtime, name, configured, gpu_rows, windows, render_text=False, inventory_only=False, pci_ids=None):
+def execute(parent, fake, runtime, name, configured, gpu_rows, windows,
+            render_text=False, inventory_only=False, pci_ids=None, encode_test=True):
     stage = runtime / name
     probes = stage / "fake probes \u00e9\u6df1"
     probes.mkdir(parents=True)
@@ -175,6 +177,8 @@ def execute(parent, fake, runtime, name, configured, gpu_rows, windows, render_t
         args += ["--sysfs-root", str(sysfs), "--dev-root", str(stage / "dev")]
     if inventory_only:
         args.append("--inventory-only")
+    elif encode_test:
+        args.append("--encode-test")
     report = json.loads(run(executable, [*args, "--json"]))
     entries = [json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines()]
     listed = check_calls(entries, windows)
@@ -331,6 +335,41 @@ def check_auto_indices(parent, fake, runtime, intel):
     print(text, end="")
 
 
+def check_capabilities(parent, fake, runtime, gpu_rows, windows):
+    configured = {}
+    for vendor, info in gpu_rows:
+        info = info.copy()
+        if vendor == "amd":
+            info["encode"] = None
+            info["encode_test_visible"] = False
+        configured.setdefault(vendor, {"targets": []})["targets"].append(info)
+    report, listed, entries, text = execute(
+        parent, fake, runtime, "capabilities", configured, gpu_rows, windows, render_text=True, encode_test=False
+    )
+    assert all(entry["event"] != "report" for entry in entries), entries
+    for gpu in report["gpus"]:
+        result = backend(gpu)
+        assert "auto_result" not in result and "auto" not in result, result
+        for name, details in result["backends"].items():
+            assert listed[(CHILDREN[gpu["vendor"]], name)] == 1, entries
+            assert details["target_verified"] is True, details
+            if gpu["vendor"] == "amd":
+                assert set(details["codecs"].values()) == {"session_open_failed"}, details
+                assert details["details"]["av1"]["failure"]["reason"] == "session_open_failed", details
+            else:
+                assert details["codecs"] == dict(zip(CODECS, ("supported", "supported", "unsupported_codec"))), details
+    assert "OK  H.264 / HEVC" in text and "AV1 unsupported" in text, text
+    print("Capability checks passed without running an encode test")
+
+    amd = next(row for row in gpu_rows if row[0] == "amd")
+    report, _, entries, _ = execute(
+        parent, fake, runtime, "encode-hidden", {"amd": configured["amd"]}, [amd], windows
+    )
+    assert not any(entry["event"] == "report" for entry in entries), entries
+    result = backend(next(gpu for gpu in report["gpus"] if gpu["vendor"] == "amd"))
+    assert result["backends"]["amf"]["failure"]["reason"] == "device_not_visible", result
+
+
 def main():
     parser = argparse.ArgumentParser(description="Test the parent CLI with fake probes.")
     parser.add_argument("--parent", type=Path, required=True)
@@ -359,6 +398,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="probe fixtures ", dir=work_dir) as staging:
         runtime = Path(staging)
         check_baseline(parent, fake, runtime, gpu_rows, windows)
+        check_capabilities(parent, fake, runtime, gpu_rows, windows)
         check_unmatched(parent, fake, runtime, amd, windows)
         if not windows:
             intel = next(info for vendor, info in gpu_rows if vendor == "intel")
