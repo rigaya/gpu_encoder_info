@@ -1,0 +1,15 @@
+project('gpu-encoder-info', 'cpp', version: '0.1.0', default_options: ['cpp_std=c++17', 'warning_level=2'])
+
+cpp = meson.get_compiler('cpp')
+sources = ['main.cpp', 'probe_process.cpp']
+deps = [dependency('threads')]
+args = []
+if host_machine.system() == 'windows'
+  sources += 'inventory_windows.cpp'
+  deps += [cpp.find_library('dxgi'), cpp.find_library('setupapi'), cpp.find_library('gdi32')]
+  args += ['-DNOMINMAX', '-DUNICODE', '-D_UNICODE']
+else
+  sources += 'inventory_linux.cpp'
+endif
+
+executable('gpu-encoder-info', sources, dependencies: deps, cpp_args: args, install: true)
