@@ -303,7 +303,9 @@ int run(const std::vector<std::string>& args) {
             if (!options.inventory_only) print_encoders(g.at("encoders"));
         }
         for (const auto& d : diagnostics) {
-            std::cerr << describe_failure(d.at("reason").get_ref<const std::string&>(), d) << '\n';
+            const auto& reason = d.at("reason").get_ref<const std::string&>();
+            if (reason == "adapter_excluded") continue;
+            std::cerr << describe_failure(reason, d) << '\n';
         }
     }
     return status == "failed" || test_error || !std::cout.flush() ? 1 : 0;

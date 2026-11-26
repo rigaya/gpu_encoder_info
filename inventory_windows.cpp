@@ -3,6 +3,7 @@
 
 #include <windows.h>
 #include <dxgi.h>
+#include <d3d11.h>
 #include <initguid.h>
 #include <dxcore.h>
 #include <setupapi.h>
@@ -23,6 +24,7 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 using nlohmann::json;
+using Module = std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)>;
 
 const char* vendor_name(unsigned vendor) {
     switch (vendor) {
@@ -77,11 +79,40 @@ struct Adapter {
     std::optional<bool> integrated;
 };
 
-bool same_luid(const std::optional<LUID>& first, const LUID& second) {
-    return first && first->LowPart == second.LowPart && first->HighPart == second.HighPart;
+bool same_luid(const LUID& first, const LUID& second) {
+    return first.LowPart == second.LowPart && first.HighPart == second.HighPart;
 }
 
-bool list_dxgi(std::vector<Adapter>& adapters, json& diagnostics, std::string& status) {
+void exclude_adapter(const Adapter& entry, const char* reason, std::vector<LUID>& excluded, json& diagnostics) {
+    excluded.push_back(*entry.luid);
+    json details = {
+        {"name", entry.name.empty() ? fallback_name(entry.vendor, entry.device) : entry.name},
+        {"vendor_id", entry.vendor}, {"device_id", entry.device},
+        {"luid", rgy_gpu_inventory::luid_string(*entry.luid)}, {"reason", reason}
+    };
+    if (entry.bdf) details["pci_bdf"] = *entry.bdf;
+    diagnostics.push_back({{"source", entry.source}, {"reason", "adapter_excluded"}, {"details", std::move(details)}});
+}
+
+bool accept_pci_address(Adapter& entry, const std::vector<Adapter>& adapters, std::vector<LUID>& excluded, json& diagnostics) {
+    UINT bus = 0, device = 0, function = 0;
+    if (!rgy_gpu_inventory::query_adapter_bdf(*entry.luid, bus, device, function)) return true;
+
+    // リモートデスクトップの仮想アダプターが返す範囲外のアドレスを除外する。
+    entry.bdf = rgy_gpu_inventory::format_pci_bdf(0, bus, device, function);
+    if (!entry.bdf) {
+        exclude_adapter(entry, "invalid_pci_address", excluded, diagnostics);
+        return false;
+    }
+    // LUIDが異なっても同一のPCIデバイスなら先に登録した行を使う。
+    if (std::any_of(adapters.begin(), adapters.end(), [&](const Adapter& existing) { return existing.bdf == entry.bdf; })) {
+        exclude_adapter(entry, "duplicate_pci_address", excluded, diagnostics);
+        return false;
+    }
+    return true;
+}
+
+bool list_dxgi(std::vector<Adapter>& adapters, std::vector<LUID>& excluded, json& diagnostics, std::string& status) {
     ComPtr<IDXGIFactory1> factory;
     const HRESULT factoryResult = CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf()));
     if (FAILED(factoryResult)) {
@@ -89,6 +120,11 @@ bool list_dxgi(std::vector<Adapter>& adapters, json& diagnostics, std::string& s
             {{"api", "CreateDXGIFactory1"}, {"code", static_cast<uint32_t>(factoryResult)}});
         return false;
     }
+
+    const Module d3d11(LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32), FreeLibrary);
+    const auto create_device = d3d11
+        ? reinterpret_cast<decltype(&D3D11CreateDevice)>(GetProcAddress(d3d11.get(), "D3D11CreateDevice")) : nullptr;
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
 
     for (UINT i = 0;; ++i) {
         ComPtr<IDXGIAdapter1> adapter;
@@ -106,13 +142,28 @@ bool list_dxgi(std::vector<Adapter>& adapters, json& diagnostics, std::string& s
                 {{"api", "IDXGIAdapter1::GetDesc1"}, {"code", static_cast<uint32_t>(descResult)}, {"index", i}});
             continue;
         }
-        if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 || !vendor_name(desc.VendorId)) continue;
-        const auto duplicate = std::find_if(adapters.begin(), adapters.end(),
-            [&](const Adapter& entry) { return same_luid(entry.luid, desc.AdapterLuid); });
-        if (duplicate != adapters.end()) continue;
-        adapters.push_back({desc.VendorId, desc.DeviceId, utf8(desc.Description), "dxgi", desc.AdapterLuid,
-            rgy_gpu_inventory::pci_bdf_from_luid(desc.AdapterLuid), static_cast<uint64_t>(desc.DedicatedVideoMemory),
-            static_cast<uint64_t>(desc.SharedSystemMemory), std::nullopt});
+        if (!vendor_name(desc.VendorId)) continue;
+        Adapter entry{desc.VendorId, desc.DeviceId, utf8(desc.Description), "dxgi", desc.AdapterLuid, std::nullopt,
+            static_cast<uint64_t>(desc.DedicatedVideoMemory), static_cast<uint64_t>(desc.SharedSystemMemory), std::nullopt};
+
+        // RDPやWARPの仮想アダプターをGPUの行に含めない。
+        if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE | DXGI_ADAPTER_FLAG_REMOTE)) {
+            exclude_adapter(entry, (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ? "software" : "remote", excluded, diagnostics);
+            continue;
+        }
+        if (std::any_of(adapters.begin(), adapters.end(),
+                [&](const Adapter& existing) { return existing.luid && same_luid(*existing.luid, desc.AdapterLuid); })) continue;
+
+        // 子と同じ機能レベルで実アダプターのデバイス作成を確かめ、直後に解放する。
+        {
+            ComPtr<ID3D11Device> device;
+            if (!create_device || FAILED(create_device(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0,
+                    levels, ARRAYSIZE(levels), D3D11_SDK_VERSION, device.GetAddressOf(), nullptr, nullptr))) {
+                exclude_adapter(entry, "d3d11_unavailable", excluded, diagnostics);
+                continue;
+            }
+        }
+        if (accept_pci_address(entry, adapters, excluded, diagnostics)) adapters.push_back(std::move(entry));
     }
 }
 
@@ -134,8 +185,7 @@ std::string dxcore_name(IDXCoreAdapter* adapter) {
     return description;
 }
 
-bool list_dxcore(std::vector<Adapter>& adapters, json& diagnostics, std::string& status) {
-    using Module = std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)>;
+bool list_dxcore(std::vector<Adapter>& adapters, std::vector<LUID>& excluded, json& diagnostics, std::string& status) {
     const Module library(LoadLibraryExW(L"dxcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32), FreeLibrary);
     if (!library) {
         const auto error = GetLastError();
@@ -200,17 +250,22 @@ bool list_dxcore(std::vector<Adapter>& adapters, json& diagnostics, std::string&
                     {{"vendor_id", hardware->vendorID}, {"device_id", hardware->deviceID}});
                 continue;
             }
+            // 描画属性の照会でDXGIから除外した仮想アダプターを追加し直さない。
+            if (std::any_of(excluded.begin(), excluded.end(),
+                    [&](const LUID& entry) { return same_luid(entry, *luid); })) continue;
             const auto match = std::find_if(adapters.begin(), adapters.end(),
-                [&](const Adapter& entry) { return same_luid(entry.luid, *luid); });
+                [&](const Adapter& entry) { return entry.luid && same_luid(*entry.luid, *luid); });
             if (match != adapters.end()) {
                 if (!match->integrated) match->integrated = dxcore_property<bool>(adapter.Get(), DXCoreAdapterProperty::IsIntegrated);
                 continue;
             }
-            adapters.push_back({hardware->vendorID, hardware->deviceID, dxcore_name(adapter.Get()), "dxcore",
-                luid, rgy_gpu_inventory::pci_bdf_from_luid(*luid),
-                dxcore_property<uint64_t>(adapter.Get(), DXCoreAdapterProperty::DedicatedAdapterMemory),
-                dxcore_property<uint64_t>(adapter.Get(), DXCoreAdapterProperty::SharedSystemMemory),
-                dxcore_property<bool>(adapter.Get(), DXCoreAdapterProperty::IsIntegrated)});
+            Adapter entry{hardware->vendorID, hardware->deviceID, dxcore_name(adapter.Get()), "dxcore",
+                luid, std::nullopt, std::nullopt, std::nullopt, std::nullopt};
+            if (!accept_pci_address(entry, adapters, excluded, diagnostics)) continue;
+            entry.dedicated = dxcore_property<uint64_t>(adapter.Get(), DXCoreAdapterProperty::DedicatedAdapterMemory);
+            entry.shared = dxcore_property<uint64_t>(adapter.Get(), DXCoreAdapterProperty::SharedSystemMemory);
+            entry.integrated = dxcore_property<bool>(adapter.Get(), DXCoreAdapterProperty::IsIntegrated);
+            adapters.push_back(std::move(entry));
         }
     }
     if (!listed) {
@@ -337,8 +392,9 @@ json adapter_json(const Adapter& entry) {
 
 void inventory_windows(nlohmann::json& gpus, nlohmann::json& diagnostics, std::string& status) {
     std::vector<Adapter> adapters;
-    const bool dxgi = list_dxgi(adapters, diagnostics, status);
-    const bool dxcore = list_dxcore(adapters, diagnostics, status);
+    std::vector<LUID> excluded;
+    const bool dxgi = list_dxgi(adapters, excluded, diagnostics, status);
+    const bool dxcore = list_dxcore(adapters, excluded, diagnostics, status);
     const bool pnp = list_pnp(adapters, diagnostics, status);
     for (const auto& entry : adapters) {
         if (entry.luid && !entry.bdf) {
