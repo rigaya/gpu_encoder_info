@@ -1,4 +1,5 @@
 ﻿#include "probe_process.h"
+#include "text_encoding.h"
 
 #include <algorithm>
 #include <array>
@@ -13,12 +14,8 @@
 #include <utility>
 
 #ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
 #include <atomic>
+#include <sstream>
 #else
 #include <cerrno>
 #include <csignal>
@@ -118,7 +115,7 @@ public:
     void stdout_data(std::string_view bytes) {
         if (error) return;
         if (bytes.size() > protocol_size_limit - protocol_size) {
-            error = "子の標準出力が上限を超えた";
+            error = "Child stdout exceeded the size limit";
             return;
         }
         protocol_size += bytes.size();
@@ -126,7 +123,7 @@ public:
             const auto newline = bytes.find('\n');
             const auto fragment = bytes.substr(0, newline);
             if (fragment.size() > protocol_line_limit - line.size()) {
-                error = "子の標準出力の行が上限を超えた";
+                error = "A child stdout line exceeded the size limit";
                 return;
             }
             line.append(fragment);
@@ -161,24 +158,24 @@ public:
 private:
     void parse_line() {
         if (!terminal.is_null()) {
-            error = "子が最終行の後にも標準出力へ書き込んだ";
+            error = "Child wrote to stdout after the final response";
             return;
         }
         auto row = Json::parse(line, nullptr, false);
         if (!row.is_object()) {
-            error = "子の標準出力が改行区切りのJSONではなかった";
+            error = "Child stdout was not newline-delimited JSON";
             return;
         }
         const auto protocol = row.find("protocol");
         if (protocol == row.end() || !protocol->is_number_integer() || *protocol != 1) {
-            error = "子のプロトコルの版が一致しなかった";
+            error = "Child protocol version did not match";
             return;
         }
         const auto type = row.find("type");
         if (type != row.end() && *type == "event") {
             const auto event = row.find("stage");
             if (event == row.end() || !valid_stage(*event)) {
-                error = "子から未知の段階を受信した";
+                error = "Child returned an unknown stage";
                 return;
             }
             stage = *event;
@@ -186,7 +183,7 @@ private:
             && type->get_ref<const std::string&>() == expected_type && valid_terminal(row, expected_type)) {
             terminal = std::move(row);
         } else {
-            error = "子の応答の種類または形式が要求と一致しなかった";
+            error = "Child response type or format did not match the request";
         }
     }
 
@@ -261,8 +258,8 @@ Json linux_loader_failure(const Capture& capture, const NativeResult& native) {
                 const auto module = slash == std::string_view::npos ? library_path : library_path.substr(slash + 1);
                 if (!module.empty()) {
                     const auto version = request.substr(0, delimiter);
-                    const auto message = std::string(module) + " に " + std::string(version)
-                        + " がない (required by " + std::string(request.substr(delimiter + required_by.size()));
+                    const auto message = std::string(module) + " lacks " + std::string(version)
+                        + " (required by " + std::string(request.substr(delimiter + required_by.size()));
                     auto failure = failure_json("library_load_failed", message, capture, native);
                     failure["module"] = module;
                     return failure;
@@ -276,7 +273,7 @@ Json linux_loader_failure(const Capture& capture, const NativeResult& native) {
         const auto library = loader_detail(line, "error while loading shared libraries: ");
         const auto suffix = library.find(library_suffix);
         if (suffix != std::string_view::npos && suffix > 0) {
-            auto failure = failure_json("library_missing", "子のローダーが共有ライブラリを開けなかった", capture, native);
+            auto failure = failure_json("library_missing", "The child loader could not open a shared library", capture, native);
             failure["module"] = library.substr(0, suffix);
             return failure;
         }
@@ -292,7 +289,7 @@ Json linux_loader_failure(const Capture& capture, const NativeResult& native) {
         }
         symbol = symbol.substr(0, symbol.find(", version "));
         if (!symbol.empty()) {
-            auto failure = failure_json("symbol_missing", "子のローダーがシンボルを解決できなかった", capture, native);
+            auto failure = failure_json("symbol_missing", "The child loader could not resolve a symbol", capture, native);
             if (!module.empty()) failure["module"] = module;
             failure["symbol"] = symbol;
             return failure;
@@ -323,46 +320,34 @@ private:
 bool make_pipe(Handle& parent, Handle& child, bool parent_reads) {
     // 親側だけ非ブロッキングにし、子の標準入出力は通常のパイプとして扱う。
     static std::atomic<uint64_t> serial{0};
-    const auto name = L"\\\\.\\pipe\\gpu_encoder_info-" + std::to_wstring(GetCurrentProcessId())
-        + L"-" + std::to_wstring(serial.fetch_add(1));
-    parent.reset(CreateNamedPipeW(name.c_str(),
+    std::basic_ostringstream<TCHAR> pipe_name;
+    pipe_name << _T("\\\\.\\pipe\\gpu_encoder_info-") << GetCurrentProcessId() << _T('-') << serial.fetch_add(1);
+    const auto name = pipe_name.str();
+    parent.reset(CreateNamedPipe(name.c_str(),
         (parent_reads ? PIPE_ACCESS_INBOUND : PIPE_ACCESS_OUTBOUND) | FILE_FLAG_FIRST_PIPE_INSTANCE,
         PIPE_TYPE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 65536, 65536, 0, nullptr));
     if (!parent) return false;
     SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
-    child.reset(CreateFileW(name.c_str(), parent_reads ? GENERIC_WRITE : GENERIC_READ, 0, &inherit,
+    child.reset(CreateFile(name.c_str(), parent_reads ? GENERIC_WRITE : GENERIC_READ, 0, &inherit,
         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
     return static_cast<bool>(child);
 }
 
-std::optional<std::wstring> utf16(const std::string& arg) {
-    if (arg.empty()) return std::wstring();
-    if (arg.size() > INT_MAX) return std::nullopt;
-    const auto length = static_cast<int>(arg.size());
-    const auto size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, arg.data(), length, nullptr, 0);
-    if (size == 0) return std::nullopt;
-    std::wstring result(static_cast<size_t>(size), L'\0');
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, arg.data(), length, result.data(), size) == 0) {
-        return std::nullopt;
-    }
-    return result;
-}
-
-void append_quoted(std::wstring& command, std::wstring_view arg) {
+void append_quoted(tstring& command, tstring_view arg) {
     // WindowsのCランタイムが元の引数配列を復元できるように引用符と逆斜線を扱う。
-    command += L'"';
+    command += _T('"');
     size_t slashes = 0;
-    for (const wchar_t character : arg) {
-        if (character == L'\\') {
+    for (const TCHAR character : arg) {
+        if (character == _T('\\')) {
             ++slashes;
             continue;
         }
-        command.append(character == L'"' ? slashes * 2 + 1 : slashes, L'\\');
+        command.append(character == _T('"') ? slashes * 2 + 1 : slashes, _T('\\'));
         command += character;
         slashes = 0;
     }
-    command.append(slashes * 2, L'\\');
-    command += L'"';
+    command.append(slashes * 2, _T('\\'));
+    command += _T('"');
 }
 
 bool drain_pipe(Handle& pipe, Capture& capture, bool protocol, NativeResult& native) {
@@ -387,16 +372,16 @@ bool drain_pipe(Handle& pipe, Capture& capture, bool protocol, NativeResult& nat
 NativeResult run_native(const std::filesystem::path& executable, const std::vector<std::string>& args,
     std::string_view input, Clock::time_point deadline, Capture& capture) {
     NativeResult result;
-    std::wstring command;
+    tstring command;
     append_quoted(command, executable.native());
     for (const auto& arg : args) {
-        const auto converted = utf16(arg);
-        if (!converted) {
+        const auto converted = from_utf8(arg);
+        if (!arg.empty() && converted.empty()) {
             result.native_failure("spawn_failed", "MultiByteToWideChar", ERROR_NO_UNICODE_TRANSLATION);
             return result;
         }
-        command += L' ';
-        append_quoted(command, *converted);
+        command += _T(' ');
+        append_quoted(command, converted);
     }
     Handle in, out, err, childIn, childOut, childErr;
     if (!make_pipe(in, childIn, false) || !make_pipe(out, childOut, true) || !make_pipe(err, childErr, true)) {
@@ -404,7 +389,7 @@ NativeResult run_native(const std::filesystem::path& executable, const std::vect
         return result;
     }
 
-    Handle job(CreateJobObjectW(nullptr, nullptr));
+    Handle job(CreateJobObject(nullptr, nullptr));
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     if (!job || !SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
@@ -430,7 +415,7 @@ NativeResult run_native(const std::filesystem::path& executable, const std::vect
         result.native_failure("spawn_failed", "UpdateProcThreadAttribute", GetLastError());
         return result;
     }
-    STARTUPINFOEXW startup{};
+    STARTUPINFOEX startup{};
     startup.StartupInfo.cb = sizeof(startup);
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     startup.StartupInfo.hStdInput = childIn.get();
@@ -440,7 +425,7 @@ NativeResult run_native(const std::filesystem::path& executable, const std::vect
 
     // 実行開始前にジョブに所属させ、子が先に子孫を起動する競合を防ぐ。
     PROCESS_INFORMATION processInfo{};
-    if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE,
+    if (!CreateProcess(executable.c_str(), command.data(), nullptr, nullptr, TRUE,
         CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr,
         &startup.StartupInfo, &processInfo)) {
         result.native_failure("spawn_failed", "CreateProcessW", GetLastError());
@@ -691,49 +676,49 @@ ProbeResult run_probe(const std::filesystem::path& executable, const std::vector
     const auto validArgument = [](const std::string& value) { return value.find('\0') == std::string::npos; };
     if (!executable.is_absolute() || executable.native().find(std::filesystem::path::value_type{}) != std::filesystem::path::string_type::npos
         || !std::all_of(args.begin(), args.end(), validArgument)) {
-        return {{}, failure_json("spawn_failed", "子の絶対パスまたは引数が不正だった", capture)};
+        return {{}, failure_json("spawn_failed", "Invalid child path or arguments", capture)};
     }
     std::error_code error;
     const auto status = std::filesystem::status(executable, error);
     if (status.type() == std::filesystem::file_type::not_found) {
-        return {{}, failure_json("probe_missing", "同じディレクトリに診断用の実行ファイルがなかった", capture)};
+        return {{}, failure_json("probe_missing", "Probe executable was not found in the probe directory", capture)};
     }
     if (error || !std::filesystem::is_regular_file(status)) {
         NativeResult native;
         if (error) native.native_failure("spawn_failed", "filesystem::status", static_cast<unsigned>(error.value()));
-        return {{}, failure_json("spawn_failed", "子の実行ファイルを確認できなかった", capture, native)};
+        return {{}, failure_json("spawn_failed", "Could not check the probe executable", capture, native)};
     }
     if (expectedType != "inventory" && expectedType != "devices" && expectedType != "result") {
-        return {{}, failure_json("protocol_error", "要求された応答の種類が不正だった", capture)};
+        return {{}, failure_json("protocol_error", "Invalid requested response type", capture)};
     }
     const auto now = Clock::now();
     const auto maximum = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::time_point::max() - now);
     const auto native = run_native(executable, args, input, now + std::clamp(timeout, 0ms, maximum), capture);
     if (native.reason && (std::string_view(native.reason) == "timeout" || std::string_view(native.reason) == "spawn_failed")) {
         const auto message = std::string_view(native.reason) == "timeout"
-            ? "子が指定時間内に終了しなかった" : "子を開始できなかった";
+            ? "Child did not exit before the timeout" : "Could not start the child";
         return {{}, failure_json(native.reason, message, capture, native)};
     }
     if (capture.error) return {{}, failure_json("protocol_error", capture.error, capture, native)};
-    if (native.reason) return {{}, failure_json(native.reason, "子との通信または待機に失敗した", capture, native)};
+    if (native.reason) return {{}, failure_json(native.reason, "Could not communicate with or wait for the child", capture, native)};
     if (!capture.terminal.is_null() && !capture.incomplete_line()) return {std::move(capture.terminal), {}};
 
 #ifdef __linux__
     if (auto failure = linux_loader_failure(capture, native); !failure.is_null()) return {{}, std::move(failure)};
 #endif
     const bool crashed = !native.signal.is_null() || (!native.exit_code.is_null() && native.exit_code != 0);
-    return {{}, failure_json(crashed ? "crash" : "protocol_error", "子が完全な最終行を返さなかった", capture, native)};
+    return {{}, failure_json(crashed ? "crash" : "protocol_error", "Child did not return a complete final response", capture, native)};
 }
 
 std::filesystem::path executable_directory() {
 #ifdef _WIN32
-    for (std::wstring path(256, L'\0'); path.size() <= 32768; path.resize(path.size() * 2)) {
-        const auto size = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    for (tstring path(256, _T('\0')); path.size() <= 32768; path.resize(path.size() * 2)) {
+        const auto size = GetModuleFileName(nullptr, path.data(), static_cast<DWORD>(path.size()));
         if (size == 0) break;
         if (size < path.size()) return std::filesystem::path(path.substr(0, size)).parent_path();
     }
 #else
-    for (std::string path(256, '\0'); path.size() <= 32768; path.resize(path.size() * 2)) {
+    for (tstring path(256, _T('\0')); path.size() <= 32768; path.resize(path.size() * 2)) {
         const auto size = readlink("/proc/self/exe", path.data(), path.size());
         if (size < 0) break;
         if (static_cast<size_t>(size) < path.size()) {

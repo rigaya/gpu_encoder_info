@@ -31,7 +31,6 @@
       <LanguageStandard>stdcpp17</LanguageStandard>
       <AdditionalIncludeDirectories>$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <AdditionalOptions>/utf-8 /Zc:__cplusplus %(AdditionalOptions)</AdditionalOptions>
-      <PreprocessorDefinitions>NOMINMAX;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ExceptionHandling>Sync</ExceptionHandling>
       <WarningLevel>Level4</WarningLevel>
       <RuntimeLibrary Condition="'$(Configuration)'=='Debug'">MultiThreadedDebug</RuntimeLibrary>
@@ -54,6 +53,8 @@
     <ClInclude Include="probe_process.h" />
     <ClInclude Include="encoder_test.h" />
     <ClInclude Include="rgy_gpu_inventory.h" />
+    <ClInclude Include="rgy_tchar.h" />
+    <ClInclude Include="text_encoding.h" />
     <ClInclude Include="json\json.hpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
@@ -62,7 +63,7 @@
       <ProjectVersion>$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('$(ProjectDir)meson.build')), "version:[ ]*'([0-9]+\.[0-9]+\.[0-9]+)'").Groups[1].Value)</ProjectVersion>
       <GitSha>unknown</GitSha>
     </PropertyGroup>
-    <Error Condition="'$(ProjectVersion)' == ''" Text="meson.buildのバージョンを読み取れませんでした。" />
+    <Error Condition="'$(ProjectVersion)' == ''" Text="Could not read the version from meson.build." />
     <Exec Command="git rev-parse --short=12 HEAD 2&gt;NUL" WorkingDirectory="$(ProjectDir)" ConsoleToMSBuild="true" IgnoreExitCode="true" StandardOutputImportance="Low">
       <Output TaskParameter="ConsoleOutput" PropertyName="BuildGitSha" />
     </Exec>

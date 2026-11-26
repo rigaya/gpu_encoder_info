@@ -108,6 +108,7 @@ Json failure(const char* reason, const char* message) {
 struct Selection {
     Json index;
     Json error;
+    std::string_view name{};
 };
 
 Selection select_device(const ProbeResult& probe, const Identity& target,
@@ -124,15 +125,15 @@ Selection select_device(const ProbeResult& probe, const Identity& target,
         if (matched || std::count_if(known.begin(), known.end(), [&](const Identity& other) {
             return compare(other, id) == Match::same;
         }) != 1) {
-            return {nullptr, failure("identity_unavailable", "同じ識別子に複数のGPU候補があります。")};
+            return {nullptr, failure("identity_unavailable", "Multiple GPUs match the same identity.")};
         }
         matched = &candidate;
     }
     if (!matched) {
         if (!probe.terminal.at("failure").is_null()) return {nullptr, probe.terminal.at("failure")};
         return unknown
-            ? Selection{nullptr, failure("identity_unavailable", "GPU識別子を照合できませんでした。")}
-            : Selection{nullptr, failure("device_not_visible", "診断子の一覧に対象GPUがありません。")};
+            ? Selection{nullptr, failure("identity_unavailable", "Could not match the GPU identity.")}
+            : Selection{nullptr, failure("device_not_visible", "The probe did not list the target GPU.")};
     }
 
     const auto& index = matched->at("encoder_device_index");
@@ -140,9 +141,9 @@ Selection select_device(const ProbeResult& probe, const Identity& target,
         std::count_if(listing.begin(), listing.end(), [&](const Json& row) {
             return row.at("encoder_device_index") == index;
         }) != 1) {
-        return {nullptr, failure("identity_unavailable", "診断子のデバイス番号を一意に特定できませんでした。")};
+        return {nullptr, failure("identity_unavailable", "Could not find a unique probe device index.")};
     }
-    return {index, nullptr};
+    return {index, nullptr, text_value(*matched, "name")};
 }
 
 std::vector<std::string> report_args(const Encoder& encoder, const char* backend, const Json& index,
@@ -199,24 +200,24 @@ Trial observe(const ProbeResult& result, const Encoder& encoder, std::string_vie
     if (match == Match::different) {
         trial.status = "device_mismatch";
         if (!row.at("failure").is_null()) trial.details["child_failure"] = row.at("failure");
-        trial.details["failure"] = failure("device_mismatch", "符号化試験で開いたGPUが対象GPUと一致しません。");
+        trial.details["failure"] = failure("device_mismatch", "The encode test opened a different GPU.");
     } else if ((!observed_codec.empty() && observed_codec != codec) ||
                (!requested_backend.empty() && requested_backend != backend) ||
                (!used_backend.empty() && !expected_backend) ||
                (encoded && (observed_codec != codec || requested_backend != backend || !expected_backend))) {
         trial.status = "protocol_error";
         if (!row.at("failure").is_null()) trial.details["child_failure"] = row.at("failure");
-        trial.details["failure"] = failure("protocol_error", "応答のコーデックまたはバックエンドが試験要求と一致しません。");
+        trial.details["failure"] = failure("protocol_error", "The probe returned an unexpected codec or backend.");
     } else if (encoded && !row.at("failure").is_null()) {
         trial.status = "protocol_error";
         trial.details["child_failure"] = row.at("failure");
-        trial.details["failure"] = failure("protocol_error", "成功の応答に失敗情報が含まれています。");
+        trial.details["failure"] = failure("protocol_error", "The success response contains failure details.");
     } else if (encoded && (row.at("frames") == 0 || row.at("bytes") == 0)) {
         trial.status = "no_output";
-        trial.details["failure"] = failure("no_output", "圧縮された映像データを確認できませんでした。");
+        trial.details["failure"] = failure("no_output", "The encode test produced no video data.");
     } else if (encoded && match == Match::unknown) {
         trial.status = "unverified";
-        trial.details["failure"] = failure("identity_unavailable", "符号化試験で開いたGPUを照合できませんでした。");
+        trial.details["failure"] = failure("identity_unavailable", "Could not match the GPU opened by the encode test.");
     } else {
         trial.status = row.at("status").get<std::string>();
         if (!encoded && row.at("failure").is_null()) {
@@ -283,7 +284,7 @@ Selection auto_selection(const std::vector<Selection>& selections,
     if (std::any_of(selections.begin(), selections.end(), [&](const Selection& selection) {
         return !selection.index.is_null() && selection.index != first->index;
     })) {
-        return {nullptr, failure("identity_unavailable", "自動選択の各バックエンドで対象GPUの番号が異なります。")};
+        return {nullptr, failure("identity_unavailable", "The target GPU has different indices across auto-select backends.")};
     }
     // 自動選択の経路が変わっても、別GPUを指すと分かっている番号は渡さない。
     for (const auto* listing : listings) {
@@ -292,7 +293,7 @@ Selection auto_selection(const std::vector<Selection>& selections,
         for (const auto& row : listing->terminal.at("devices")) {
             if (row.at("encoder_device_index") != first->index) continue;
             if (found || compare(target, identity(row)) != Match::same) {
-                return {nullptr, failure("identity_unavailable", "自動選択で対象GPUを一意に指定できません。")};
+                return {nullptr, failure("identity_unavailable", "Auto select could not identify the target GPU uniquely.")};
             }
             found = true;
         }
@@ -332,8 +333,13 @@ void test_encoders(Json& gpus, const fs::path& probeDir, std::chrono::millisecon
                 }
                 const auto& listing = it->second;
                 auto selection = !listing.terminal.is_null() && listing.terminal.at("backend") != backend
-                    ? Selection{nullptr, failure("protocol_error", "一覧のバックエンドが試験要求と一致しません。")}
+                    ? Selection{nullptr, failure("protocol_error", "The device list has an unexpected backend.")}
                     : select_device(listing, known[i], known);
+                // PCI IDだけの表示名は、一意に照合できた子の最初の有効な名前で補う。
+                if (text_value(gpu, "name_source") == "pci_id" && !selection.name.empty()) {
+                    gpu["name"] = selection.name;
+                    gpu["name_source"] = encoder.name;
+                }
                 listings.push_back(&listing);
                 selections.push_back(std::move(selection));
                 backends[backend] = run_backend(path, encoder, backend, selections.back(), known[i], known, input, timeout);

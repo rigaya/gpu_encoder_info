@@ -7,13 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       nvenc_ref:
-        description: NVEncのGit ref（空欄ならchildren.env）
+        description: NVEnc Git ref (defaults to children.env)
         type: string
       qsvenc_ref:
-        description: QSVEncのGit ref（空欄ならchildren.env）
+        description: QSVEnc Git ref (defaults to children.env)
         type: string
       vceenc_ref:
-        description: VCEEncのGit ref（空欄ならchildren.env）
+        description: VCEEnc Git ref (defaults to children.env)
         type: string
 
 permissions:
@@ -47,14 +47,14 @@ jobs:
         run: |
           set -euo pipefail
           version=$(sed -nE "s/^project\(.*version: *'([0-9]+\.[0-9]+\.[0-9]+)'.*/\1/p" meson.build)
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'meson.buildの版が不正です。' >&2; exit 1; }
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Invalid version in meson.build.' >&2; exit 1; }
           release_sha=$(git rev-parse HEAD)
           [[ "$release_sha" == "$(git rev-parse "$GITHUB_SHA^{commit}")" ]]
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             [[ "$GITHUB_REF_NAME" == "$version" && "$(git rev-parse "refs/tags/$version^{commit}")" == "$release_sha" ]] ||
-              { echo 'タグの版またはコミットが一致しません。' >&2; exit 1; }
+              { echo 'The tag version or commit does not match.' >&2; exit 1; }
           elif git show-ref --verify --quiet "refs/tags/$version"; then
-            echo "タグ$versionは既に存在します。" >&2
+            echo "Tag $version already exists." >&2
             exit 1
           fi
           printf 'version=%s\nrelease_sha=%s\n' "$version" "$release_sha" >> "$GITHUB_OUTPUT"
@@ -68,7 +68,7 @@ jobs:
               await github.rest.repos.getReleaseByTag({
                 ...context.repo, tag: process.env.RELEASE_TAG
               });
-              core.setFailed('この版のリリースは既に存在します。');
+              core.setFailed('A release for this version already exists.');
             } catch (error) {
               if (error.status !== 404) throw error;
             }
@@ -92,7 +92,7 @@ jobs:
               const name = repo.toLowerCase();
               const ref = process.env[envKey + '_OVERRIDE'] || defaults[envKey + '_REF'];
               if (!ref || !/^[A-Za-z0-9][A-Za-z0-9._/+-]*$/.test(ref)) {
-                throw new Error(repo + 'のGit refが不正です。');
+                throw new Error(repo + ' Git ref is invalid.');
               }
               const { data } = await github.rest.repos.getCommit({ owner: 'rigaya', repo, ref });
               core.setOutput(name + '_ref', ref);
@@ -207,15 +207,15 @@ jobs:
           $ffmpeg = Join-Path $env:RUNNER_TEMP 'ffmpeg_lgpl.7z'
           $headers = Join-Path $env:RUNNER_TEMP 'hwenc_headers.7z'
           curl.exe -fsSL --retry 3 -o $ffmpeg "$base/20260812/ffmpeg_dlls_for_hwenc_20260812.7z"
-          if ($LASTEXITCODE -ne 0) { throw 'FFmpegの取得に失敗しました' }
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download FFmpeg' }
           curl.exe -fsSL --retry 3 -o $headers "$base/20250830/hwenc_headers_20260411.7z"
-          if ($LASTEXITCODE -ne 0) { throw 'hwenc_headersの取得に失敗しました' }
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download hwenc_headers' }
           foreach ($encoder in @('NVEnc', 'QSVEnc', 'VCEEnc')) {
             7z x -y "-o$encoder\ffmpeg_lgpl" $ffmpeg 'include\*' 'lib\x64\*.lib'
-            if ($LASTEXITCODE -ne 0) { throw "$encoder 向けFFmpegの展開に失敗しました" }
+            if ($LASTEXITCODE -ne 0) { throw "Could not extract FFmpeg for $encoder" }
           }
           7z x -y "-o$env:RUNNER_TEMP" $headers 'openclheaders\*'
-          if ($LASTEXITCODE -ne 0) { throw 'OpenCLヘッダーの展開に失敗しました' }
+          if ($LASTEXITCODE -ne 0) { throw 'Could not extract the OpenCL headers' }
           Add-Content -Path $env:GITHUB_ENV -Value "OPENCL_HEADERS=$env:RUNNER_TEMP\openclheaders"
       - name: Setup CUDA 11.8
         shell: pwsh
@@ -223,14 +223,14 @@ jobs:
           $installer = Join-Path $env:RUNNER_TEMP 'cuda_installer.exe'
           $url = 'https://developer.download.nvidia.com/compute/cuda/11.8.0/network_installers/cuda_11.8.0_windows_network.exe'
           curl.exe -fsSL --retry 3 -o $installer $url
-          if ($LASTEXITCODE -ne 0) { throw 'CUDAの取得に失敗しました' }
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download CUDA' }
           $components = @('-s', 'nvcc_11.8', 'cudart_11.8',
                           'npp_11.8', 'npp_dev_11.8', 'nvml_dev_11.8', 'nvrtc_11.8',
                           'nvrtc_dev_11.8', 'visual_studio_integration_11.8')
           $install = Start-Process -FilePath $installer -ArgumentList $components -Wait -PassThru
           $cuda = Join-Path $env:ProgramFiles 'NVIDIA GPU Computing Toolkit\CUDA\v11.8'
           if (($install.ExitCode -notin @(0, 3010)) -or !(Test-Path "$cuda\bin\nvcc.exe")) {
-            throw "CUDAのインストールに失敗しました (終了コード $($install.ExitCode))"
+            throw "Could not install CUDA (exit code $($install.ExitCode))"
           }
           Add-Content -Path $env:GITHUB_ENV -Value "CUDA_PATH=$cuda", "CUDA_PATH_V11_8=$cuda"
       - name: Build the parent and probes
@@ -257,7 +257,7 @@ jobs:
           if ($probeExitCode -ne 1 -or $result.type -ne 'inventory' -or
               $result.failure.reason -ne 'library_load_failed' -or $result.failure.code -ne 126 -or
               $result.failure.module -ne 'nvcuda.dll') {
-            throw 'NVEncのnvcuda.dll欠落診断が想定と異なります'
+            throw 'Unexpected NVEnc diagnostic for missing nvcuda.dll'
           }
           $rows
           exit 0
@@ -269,12 +269,12 @@ jobs:
         run: |
           $version = & .\dist\windows-x64\gpu_encoder_info.exe --version
           if ($LASTEXITCODE -ne 0 -or $version -ne "gpu_encoder_info $env:VERSION ($($env:RELEASE_SHA.Substring(0, 12)))") {
-            throw 'Windows配布物のバージョンまたはSHAが一致しません'
+            throw 'The Windows build version or SHA does not match'
           }
           $archive = Join-Path $PWD "gpu_encoder_info_$($env:VERSION)_windows-x64.zip"
           Push-Location dist/windows-x64
           7z a -tzip $archive .
-          if ($LASTEXITCODE -ne 0) { throw 'Windows配布物の圧縮に失敗しました' }
+          if ($LASTEXITCODE -ne 0) { throw 'Could not archive the Windows distribution' }
           Pop-Location
       - uses: actions/upload-artifact@v4
         with:
@@ -304,12 +304,12 @@ jobs:
               ...context.repo, per_page: 100
             });
             if (releases.some(release => release.tag_name === tag)) {
-              throw new Error('この版のリリースは既に存在します。');
+              throw new Error('A release for this version already exists.');
             }
             if (context.eventName === 'workflow_dispatch') {
               try {
                 await github.rest.git.getRef({ ...context.repo, ref: 'tags/' + tag });
-                throw new Error('ビルド中に同名のタグが作られました。');
+                throw new Error('A tag with this name was created during the build.');
               } catch (error) {
                 if (error.status !== 404) throw error;
               }
@@ -337,7 +337,7 @@ jobs:
           else
             tag_args=(--target "$RELEASE_SHA")
           fi
-          printf '## 子プローブ\n\n- NVEnc %s (%s)\n- QSVEnc %s (%s)\n- VCEEnc %s (%s)\n' \
+          printf '## Child probes\n\n- NVEnc %s (%s)\n- QSVEnc %s (%s)\n- VCEEnc %s (%s)\n' \
             "$NVENC_REF" "$NVENC_SHA" "$QSVENC_REF" "$QSVENC_SHA" "$VCEENC_REF" "$VCEENC_SHA" > release-notes.md
           gh release create "$TAG" --draft --title "gpu_encoder_info $TAG" --notes-file release-notes.md "${tag_args[@]}" \
             "release/gpu_encoder_info_${TAG}_linux-x64.tar.xz" "release/gpu_encoder_info_${TAG}_windows-x64.zip"

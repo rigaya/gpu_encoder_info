@@ -108,13 +108,13 @@ def check_failure(parent, sysfs, child, env, reason, diagnostic, module=None, sy
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--parent", required=True, type=Path, help="親CLIの実行ファイル")
-    parser.add_argument("--nvenc", type=Path, help="libcuda.so.1に動的依存する実際のNVEnc診断子")
-    parser.add_argument("--loader", type=Path, help="libcuda.so.1にキャッシュ経由でのみ到達するglibcのローダー")
+    parser = argparse.ArgumentParser(description="Check that the parent CLI reports Linux loader errors.")
+    parser.add_argument("--parent", required=True, type=Path, help="Parent CLI executable")
+    parser.add_argument("--nvenc", type=Path, help="Real NVEnc probe that dynamically links libcuda.so.1")
+    parser.add_argument("--loader", type=Path, help="glibc loader that finds libcuda.so.1 only through its cache")
     args = parser.parse_args()
     if bool(args.nvenc) != bool(args.loader):
-        parser.error("--nvencと--loaderは同時に指定してください")
+        parser.error("Specify --nvenc and --loader together")
     parent = args.parent.resolve()
     env = dict(os.environ, LC_ALL="C")
     env.pop("LD_LIBRARY_PATH", None)
@@ -129,12 +129,12 @@ def main():
                       "error while loading shared libraries", module=SONAME)
         check_failure(parent, sysfs, missing_symbol, env, "symbol_missing",
                       "symbol lookup error", module=str(missing_symbol), symbol=SYMBOL)
-        version_detail = f"{SONAME} に {REQUIRED_VERSION} がない"
+        version_detail = f"{SONAME} lacks {REQUIRED_VERSION}"
         check_failure(parent, sysfs, missing_version, env, "library_load_failed",
                       f"version `{REQUIRED_VERSION}' not found", module=SONAME,
                       message=f"{version_detail} (required by {missing_version})", exit_codes=(1, 127))
         human = run(parent_args(parent, sysfs, missing_version), env)
-        assert human.returncode == 0 and f"ライブラリの版が古い ({version_detail})" in human.stdout, human
+        assert human.returncode == 0 and f"library version too old ({version_detail})" in human.stdout, human
 
         ordinary_exit = root / "ordinary exit" / "nvencc-probe"
         make_script(ordinary_exit, "echo 'probe failed' >&2\nexit 127\n")
@@ -155,7 +155,7 @@ def main():
         assert {item["reason"] for item in result["diagnostics"] if item["source"] == "cuda"} == {
             "device_not_visible"
         }, result
-        print("構造化された最終応答を優先")
+        print("Structured terminal response takes priority")
 
         if args.nvenc:
             nvenc = root / "actual NVEnc" / "nvencc-probe"

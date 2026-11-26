@@ -277,10 +277,10 @@ void linux_memory(const PciDevice& device, int fd, json& vram, json& diagnostics
             vram["reported_dedicated_bytes"] = *bytes;
             vram["source"] = "amdgpu";
         } else {
-            diagnostic(diagnostics, "amdgpu", "vram_unavailable", "mem_info_vram_totalを取得できません。", device.bdf);
+            diagnostic(diagnostics, "amdgpu", "vram_unavailable", "Could not read mem_info_vram_total.", device.bdf);
         }
         if (!uma) {
-            diagnostic(diagnostics, "amdgpu", "kind_unavailable", "AMDGPU_INFO_DEV_INFOでメモリの種類を判定できません。", device.bdf, error);
+            diagnostic(diagnostics, "amdgpu", "kind_unavailable", "AMDGPU_INFO_DEV_INFO could not identify the memory type.", device.bdf, error);
             return;
         }
         vram["kind"] = *uma ? "uma" : "discrete";
@@ -288,14 +288,17 @@ void linux_memory(const PciDevice& device, int fd, json& vram, json& diagnostics
         if (bytes) vram[*uma ? "reserved_bytes" : "dedicated_bytes"] = *bytes;
     } else if (device.vendor == 0x8086 && (device.driver == "xe" || device.driver == "i915")) {
         const auto info = fd >= 0 ? intel_memory(fd, device.driver) : MemoryQuery{std::nullopt, ENODEV};
+        if (info.error != 0) {
+            diagnostic(diagnostics, device.driver.c_str(), "vram_unavailable",
+                "Could not query device memory regions.", device.bdf, info.error);
+            return;
+        }
+        // 照会に成功し専用領域がなければ、IntelのGPUは共有メモリーとして扱う。
+        vram["kind"] = info.total ? "discrete" : "uma";
+        vram["kind_source"] = device.driver;
         if (info.total) {
-            vram["kind"] = "discrete";
-            vram["kind_source"] = device.driver;
             vram["dedicated_bytes"] = *info.total;
             vram["source"] = device.driver;
-        } else {
-            diagnostic(diagnostics, device.driver.c_str(), "vram_unavailable",
-                "デバイスメモリ領域の容量を取得できません。", device.bdf, info.error);
         }
     }
 }
@@ -315,7 +318,7 @@ void cuda_inventory(json& gpus, json& diagnostics, const fs::path& probe_dir, st
         const auto& bdf = row.at("pci_bdf");
         const auto normalized = bdf.is_string() ? gpu::normalize_pci_bdf(bdf.get_ref<const std::string&>()) : std::nullopt;
         if (!normalized) {
-            diagnostic(diagnostics, "cuda", "identity_unavailable", "CUDAデバイスに有効なPCIアドレスがありません。");
+            diagnostic(diagnostics, "cuda", "identity_unavailable", "The CUDA device has no valid PCI address.");
             continue;
         }
         observed[*normalized].push_back(&row);
@@ -326,7 +329,7 @@ void cuda_inventory(json& gpus, json& diagnostics, const fs::path& probe_dir, st
         const auto found = observed.find(bdf);
         if (found == observed.end() || found->second.size() != 1) {
             diagnostic(diagnostics, "cuda", found == observed.end() ? "device_not_visible" : "identity_unavailable",
-                found == observed.end() ? "PCIデバイスに対応するCUDAの観測がありません。" : "同じPCIアドレスに複数のCUDAデバイスがあります。", bdf);
+                found == observed.end() ? "No CUDA device matches this PCI device." : "Multiple CUDA devices share this PCI address.", bdf);
             continue;
         }
         const auto& row = *found->second.front();
@@ -353,7 +356,7 @@ void cuda_inventory(json& gpus, json& diagnostics, const fs::path& probe_dir, st
         observed.erase(found);
     }
     for (const auto& entry : observed) {
-        diagnostic(diagnostics, "cuda", "identity_unavailable", "CUDAデバイスをPCI一覧に照合できません。", entry.first);
+        diagnostic(diagnostics, "cuda", "identity_unavailable", "Could not match the CUDA device to the PCI list.", entry.first);
     }
 }
 
@@ -424,7 +427,7 @@ void inventory_linux(json& gpus, json& diagnostics, std::string& status, const f
 
     std::error_code error;
     if (sysfs == "/sys" && fs::exists(dev / "dxg", error)) {
-        diagnostic(diagnostics, "wsl", "inventory_scope_limited", "WSLの仮想GPUはPCIとDRMの一覧から照合できる範囲に限ります。");
+        diagnostic(diagnostics, "wsl", "inventory_scope_limited", "WSL virtual GPUs are limited to devices that can be matched using PCI and DRM.");
         if (status == "complete") status = "partial";
     }
 }

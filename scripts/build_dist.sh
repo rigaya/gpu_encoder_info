@@ -15,16 +15,16 @@ jobs=""
 
 usage() {
     cat <<'USAGE'
-使い方: build_dist.sh --platform=linux|windows --nvenc=PATH --qsvenc=PATH --vceenc=PATH
+Usage: build_dist.sh --platform=linux|windows --nvenc=PATH --qsvenc=PATH --vceenc=PATH
                       [--ffmpeg-nvenc-prefix=PATH] [--ffmpeg-vaapi-prefix=PATH]
                       [--build-root=PATH] [--meson=PATH] [--jobs=N]
 
-子のソースとサブモジュールを用意してください。親と子の計4実行ファイルをdist/<platform>-x64へ配置します。
-Linuxのビルドにはx86_64、Meson、Ninja、CMake、CUDA Toolkit、OpenCL/VA-API/DRMの開発用ファイルが必要です。
-Linuxではbuild_scriptsのprobe_nvencとprobe_vaapiでインストールしたFFmpegを指定してください。
-FFMPEG_PROBE_NVENC_PREFIXとFFMPEG_PROBE_VAAPI_PREFIXでも指定できます。中間生成物の既定の保存先は.buildです。
-WindowsはWSL上で実行し、Windows側のVisual Studio 2022と各子のビルド依存物を使用します。
-Visual Studioの既定のCommunity版以外では、VCVARS64にvcvars64.batのWindowsパスを指定してください。
+Provide the encoder sources and their submodules. The four executables are staged in dist/<platform>-x64.
+Linux requires x86_64, Meson, Ninja, CMake, the CUDA Toolkit, and OpenCL, VA-API, and DRM development files.
+On Linux, use FFmpeg installed by the probe_nvenc and probe_vaapi targets in build_scripts.
+You can also set FFMPEG_PROBE_NVENC_PREFIX and FFMPEG_PROBE_VAAPI_PREFIX. The default build directory is .build.
+Build for Windows from WSL with Visual Studio 2022 and the encoder dependencies installed on Windows.
+For a non-default Visual Studio installation, set VCVARS64 to the Windows path to vcvars64.bat.
 USAGE
 }
 
@@ -45,33 +45,33 @@ for arg in "$@"; do
         --meson=*) meson="${arg#*=}" ;;
         --jobs=*) jobs="${arg#*=}" ;;
         --help|-h) usage; exit 0 ;;
-        *) fail "不明なオプション: $arg" ;;
+        *) fail "Unknown option: $arg" ;;
     esac
 done
 
 case "$platform" in
     linux|windows) ;;
-    *) usage >&2; fail "--platformにlinuxまたはwindowsを指定してください" ;;
+    *) usage >&2; fail "Set --platform to linux or windows" ;;
 esac
 
 for name in nvenc qsvenc vceenc; do
-    [[ -n "${!name}" && -d "${!name}" ]] || fail "--${name}に子のソースディレクトリを指定してください"
+    [[ -n "${!name}" && -d "${!name}" ]] || fail "Set --${name} to the encoder source directory"
     printf -v "$name" '%s' "$(realpath -- "${!name}")"
 done
-[[ -n "$build_root" ]] || fail "--build-rootには空でないパスを指定してください"
+[[ -n "$build_root" ]] || fail "Set --build-root to a non-empty path"
 build_root="$(realpath -m -- "$build_root")"
 jobs="${jobs:-$(nproc)}"
-[[ "$jobs" =~ ^[1-9][0-9]*$ ]] || fail "--jobsには正の整数を指定してください"
+[[ "$jobs" =~ ^[1-9][0-9]*$ ]] || fail "Set --jobs to a positive integer"
 
 if [[ "$platform" == linux ]]; then
     for variant in nvenc vaapi; do
         prefix_var="ffmpeg_${variant}_prefix"
         [[ -n "${!prefix_var}" && -d "${!prefix_var}" ]] ||
-            fail "--ffmpeg-${variant}-prefixに診断用FFmpegのインストール先を指定してください"
+            fail "Set --ffmpeg-${variant}-prefix to the probe FFmpeg installation directory"
         printf -v "$prefix_var" '%s' "$(realpath -- "${!prefix_var}")"
         for component in libavutil libavcodec libavformat libavfilter libavdevice libswresample; do
             [[ -f "${!prefix_var}/lib/${component}.a" && -f "${!prefix_var}/lib/pkgconfig/${component}.pc" ]] ||
-                fail "診断用FFmpegの静的ライブラリまたはpkg-config定義が見つかりません (${!prefix_var}, ${component})"
+                fail "Missing probe FFmpeg static library or pkg-config file (${!prefix_var}, ${component})"
         done
     done
 fi
@@ -86,13 +86,13 @@ build_meson() {
 }
 
 build_linux() {
-    [[ "$(uname -m)" == x86_64 ]] || fail "Linux配布ビルドにはx86_64の環境が必要です"
+    [[ "$(uname -m)" == x86_64 ]] || fail "Building the Linux package requires an x86_64 host"
     local meson_cmd=("$meson")
     if [[ "$meson" == *.py ]]; then
-        [[ -f "$meson" ]] || fail "Mesonが見つかりません: $meson"
+        [[ -f "$meson" ]] || fail "Meson not found: $meson"
         meson_cmd=(python3 "$meson")
     else
-        command -v "$meson" >/dev/null || fail "Mesonが見つかりません: $meson"
+        command -v "$meson" >/dev/null || fail "Meson not found: $meson"
     fi
 
     # NVEncのMeson構成とCUDAコンパイラの検索で同じツールキットを使う。
@@ -116,7 +116,7 @@ build_linux() {
 
 build_windows() (
     command -v cmd.exe >/dev/null && command -v wslpath >/dev/null ||
-        fail "Windows配布ビルドはWindows相互運用を有効にしたWSLで実行してください"
+        fail "Build the Windows package from WSL with Windows interoperability enabled"
 
     local vcvars="${VCVARS64:-C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat}"
     local solutions=(
@@ -135,9 +135,9 @@ build_windows() (
         printf '@echo off\r\nsetlocal DisableDelayedExpansion\r\n'
         printf 'call "%s"\r\nif errorlevel 1 exit /b 1\r\n' "${vcvars//%/%%%%}"
         for i in "${!solutions[@]}"; do
-            [[ -f "${solutions[i]}" ]] || fail "ソリューションが見つかりません: ${solutions[i]}"
+            [[ -f "${solutions[i]}" ]] || fail "Solution not found: ${solutions[i]}"
             win_sln="$(wslpath -w "$(realpath -- "${solutions[i]}")")"
-            [[ "$win_sln" != *[\"$'\r\n']* ]] || fail "ソリューションのパスに使用できない文字があります: $win_sln"
+            [[ "$win_sln" != *[\"$'\r\n']* ]] || fail "The solution path contains an unsupported character: $win_sln"
             printf 'MSBuild.exe "%s" /p:Configuration=%s /p:Platform=x64 /t:Build /m:%s /nr:false /nologo\r\n' \
                 "${win_sln//%/%%}" "${configs[i]}" "$jobs"
             printf 'if errorlevel 1 exit /b 1\r\n'
@@ -149,7 +149,7 @@ build_windows() (
 if [[ "$platform" == linux ]]; then
     build_linux
 else
-    [[ "${VCVARS64:-}" != *[\"$'\r\n']* ]] || fail "VCVARS64のパスに使用できない文字があります"
+    [[ "${VCVARS64:-}" != *[\"$'\r\n']* ]] || fail "The VCVARS64 path contains an unsupported character"
     build_windows
 fi
 

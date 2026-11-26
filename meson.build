@@ -21,7 +21,7 @@ link_args = []
 if host_machine.system() == 'windows'
   sources += 'inventory_windows.cpp'
   deps += [cpp.find_library('dxgi'), cpp.find_library('setupapi'), cpp.find_library('gdi32')]
-  args += ['-DNOMINMAX', '-DUNICODE', '-D_UNICODE']
+  args += ['-DUNICODE', '-D_UNICODE']
 else
   sources += 'inventory_linux.cpp'
   link_args += ['-static-libstdc++', '-static-libgcc']

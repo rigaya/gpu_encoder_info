@@ -41,17 +41,17 @@ def pe_imports(data):
     """通常と遅延の記述子を読み、名前の仮想アドレスをファイル内の位置に変換する。"""
     pe, = struct.unpack_from("<I", data, 0x3C)
     if data[:2] != b"MZ" or data[pe:pe + 4] != b"PE\0\0":
-        raise ValueError("PEヘッダーが不正")
+        raise ValueError("Invalid PE header")
     machine, sections = struct.unpack_from("<HH", data, pe + 4)
     optional_size, = struct.unpack_from("<H", data, pe + 20)
     optional = pe + 24
     magic, = struct.unpack_from("<H", data, optional)
     if machine != 0x8664 or magic != 0x20B or optional_size < 112:
-        raise ValueError("Windows x64のPEが必要")
+        raise ValueError("Expected a Windows x64 PE file")
     image_base, = struct.unpack_from("<Q", data, optional + 24)
     count, = struct.unpack_from("<I", data, optional + 108)
     if count > (optional_size - 112) // 8:
-        raise ValueError("データディレクトリの個数が不正")
+        raise ValueError("Invalid PE data directory count")
 
     ranges = []
     for i in range(sections):
@@ -59,14 +59,14 @@ def pe_imports(data):
             "<III", data, optional + optional_size + 40 * i + 12
         )
         if raw_size and raw_offset + raw_size > len(data):
-            raise ValueError("PEセクションがファイルの範囲外")
+            raise ValueError("PE section extends beyond the file")
         ranges.append((address, raw_size, raw_offset))
 
     def file_offset(rva):
         for address, size, offset in ranges:
             if address <= rva < address + size:
                 return offset + rva - address, offset + size
-        raise ValueError(f"PEファイルに対応する位置がない仮想アドレス {rva:#x}")
+        raise ValueError(f"PE virtual address {rva:#x} has no file offset")
 
     def names(index, size, name_offset):
         if index >= count:
@@ -87,7 +87,7 @@ def pe_imports(data):
                     name_rva -= image_base
             name, boundary = file_offset(name_rva)
             result.append(data[name:data.index(b"\0", name, boundary)].decode("ascii"))
-        raise ValueError("インポート表に終端記述子がない")
+        raise ValueError("PE import table has no terminating descriptor")
 
     return names(1, 20, 12), names(13, 32, 4)
 
@@ -100,7 +100,7 @@ def windows_dependencies(path, name):
         dll = dependency.lower()
         api_set = re.fullmatch(r"(?:api|ext)-ms-win-[a-z0-9-]+\.dll", dll)
         if dll not in SYSTEM_DLLS and not api_set:
-            errors.append(f"通常インポート {dependency}")
+            errors.append(f"regular import {dependency}")
     for dependency in delay:
         dll = dependency.lower()
         if (
@@ -109,7 +109,7 @@ def windows_dependencies(path, name):
             or (name == "nvencc-probe" and NPP_DLL.fullmatch(dll))
         ):
             continue
-        errors.append(f"遅延ロード {dependency}")
+        errors.append(f"delay-load import {dependency}")
     return errors
 
 
@@ -124,7 +124,7 @@ def linux_dependencies(path, name):
     with path.open("rb") as binary:
         header = binary.read(20)
     if len(header) != 20 or header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00":
-        raise ValueError("Linux x64のELFが必要")
+        raise ValueError("Expected a Linux x64 ELF file")
     imports = re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", readelf(path, "-d"))
     versions = re.findall(r"\bName: GLIBC_([0-9]+(?:\.[0-9]+)+)\b", readelf(path, "--version-info"))
     minimum = max(versions, key=lambda value: tuple(map(int, value.split("."))), default="-")
@@ -133,13 +133,13 @@ def linux_dependencies(path, name):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directory", type=Path, help="配布ディレクトリ")
+    parser = argparse.ArgumentParser(description="Check distribution dependencies without running the binaries.")
+    parser.add_argument("directory", type=Path, help="Distribution directory")
     parser.add_argument("--platform", choices=("linux", "windows"))
     args = parser.parse_args()
     folder = args.directory
     if not folder.is_dir():
-        parser.error(f"配布ディレクトリがありません {folder}")
+        parser.error(f"Distribution directory not found: {folder}")
     platform = args.platform or ("windows" if (folder / "gpu_encoder_info.exe").is_file() else "linux")
     inspect = windows_dependencies if platform == "windows" else linux_dependencies
     suffix = ".exe" if platform == "windows" else ""
@@ -148,15 +148,15 @@ def main():
         path = folder / (name + suffix)
         try:
             for error in inspect(path, name):
-                print(f"{path.name}: 許可されていない依存 {error}", file=sys.stderr)
+                print(f"{path.name}: disallowed dependency ({error})", file=sys.stderr)
                 failed = True
         except (OSError, ValueError, struct.error, subprocess.CalledProcessError) as error:
-            print(f"{path.name}: 検査失敗 {error}", file=sys.stderr)
+            print(f"{path.name}: dependency check failed ({error})", file=sys.stderr)
             failed = True
     for path in folder.iterdir():
         name = path.name.lower()
         if name.endswith((".dll", ".so")) or ".so." in name:
-            print(f"{path.name}: 補助ライブラリが同梱されています", file=sys.stderr)
+            print(f"{path.name}: unexpected bundled library", file=sys.stderr)
             failed = True
     return int(failed)
 

@@ -96,9 +96,9 @@ def create_sysfs(sysfs, gpu_rows):
             (node / field).write_text(f"0x{value:x}\n", encoding="ascii")
 
 
-def execute(parent, fake, runtime, name, configured, gpu_rows, windows, render_text=False, inventory_only=False):
+def execute(parent, fake, runtime, name, configured, gpu_rows, windows, render_text=False, inventory_only=False, pci_ids=None):
     stage = runtime / name
-    probes = stage / "fake probes"
+    probes = stage / "fake probes \u00e9\u6df1"
     probes.mkdir(parents=True)
     app = stage / "application"
     app.mkdir()
@@ -116,6 +116,8 @@ def execute(parent, fake, runtime, name, configured, gpu_rows, windows, render_t
     if not windows:
         sysfs = stage / "sys"
         create_sysfs(sysfs, gpu_rows)
+        if pci_ids is not None:
+            (sysfs / "pci.ids").write_text(pci_ids, encoding="utf-8")
         # 既定のCUDA一覧取得と、差し替え先による一覧取得の両方を観測する。
         if "nvidia" in configured:
             shutil.copy2(fake, app / CHILDREN["nvidia"])
@@ -145,6 +147,7 @@ def check_baseline(parent, fake, runtime, gpu_rows, windows):
             info["actions"] = {"nvenc": {"hevc": "mismatch", "av1": "unknown"}}
         elif vendor == "intel":
             info["actions"] = {"qsv": {"h264": "warning"}}
+            info["name"] = "Fixture Intel GPU \u00e9"
             if windows:
                 info["actions"]["qsv"].update({"hevc": "mismatch", "av1": "unknown"})
         spec = configured.setdefault(vendor, {"targets": [], "auto_backend": "vaapi"})
@@ -197,26 +200,28 @@ def check_baseline(parent, fake, runtime, gpu_rows, windows):
             assert selected["encoder_device_index"] == info["index"], row
 
         if not windows and vendor == "intel":
+            assert (row["name"], row["name_source"]) == (info["name"], "qsvenc"), row
             assert result["auto"] == {codec: "vaapi" for codec in CODECS}, row
             assert result["auto_result"]["status"] == "available", row
             assert all(status == "encoded" for status in result["auto_result"]["codecs"].values()), row
     if not windows:
-        names = [row["name"] for row in report["gpus"] if row["vendor"] == "nvidia"]
-        assert len(names) == 2 and names[0] == names[1], report
+        names = [(row["name"], row["name_source"]) for row in report["gpus"] if row["vendor"] == "nvidia"]
+        assert names == [("same GPU name", "cuda")] * 2, report
     for sample in (
-        "NVEnc", "QSVEnc", "VCEEnc", "H.264", "fixture-driver.dll", "失敗", "対象外",
-        "異常終了", "タイムアウト", "診断子なし", "GPU不一致", "未照合",
+        "NVEnc", "QSVEnc", "VCEEnc", "H.264", "fixture-driver.dll", "failed", "n/a",
+        "crash", "timeout", "probe missing", "GPU mismatch", "unverified",
     ):
         assert sample in text, (sample, text)
-    assert "部分成功" in text, text
-    assert "。)" not in text, text
+    assert "partial" in text, text
+    assert ".)" not in text, text
     if not windows:
-        assert "H.264 / HEVC / AV1 (auto → vaapi)" in text, text
-    reasons = ("異常終了", "タイムアウト", "GPU不一致", "未照合", "ライブラリなし")
+        assert "Fixture Intel GPU \u00e9" in text, text
+        assert "H.264 / HEVC / AV1 (auto -> vaapi)" in text, text
+    reasons = ("crash", "timeout", "GPU mismatch", "unverified", "library missing")
     for line in text.splitlines():
         if any(reason in line for reason in reasons) and any(codec in line for codec in ("H.264", "HEVC", "AV1")):
             assert line.lstrip().startswith(("H.264 ", "HEVC ", "AV1 ")) and " / " not in line, line
-    print(f"基本ケース成功（GPU {len(report['gpus'])}台、符号化 {tests}回）")
+    print(f"Baseline passed ({len(report['gpus'])} GPUs, {tests} encode tests)")
     print(text, end="")
 
 
@@ -243,9 +248,13 @@ def check_unmatched(parent, fake, runtime, amd, windows):
             assert reports == 0, entries
             expected = "unverified" if mode == "identity_unavailable" else "failed"
             assert result["status"] == expected and result["failure"]["reason"] == mode, result
-        label = {"identity_unavailable": "GPU識別子なし", "unverified": "未照合", "device_not_visible": "GPU検出不可"}[mode]
+        if not windows:
+            expected_name = ("probe GPU name", "vceenc") if mode == "unverified" else ("AMD 1002:0abc", "pci_id")
+            assert (row["name"], row["name_source"]) == expected_name, row
+        label = {"identity_unavailable": "GPU identity unavailable", "unverified": "unverified",
+                 "device_not_visible": "GPU not visible"}[mode]
         assert label in text, (label, text)
-        print(f"{mode}のケース成功")
+        print(f"{mode} case passed")
         print(text, end="")
 
 
@@ -253,9 +262,12 @@ def check_auto_indices(parent, fake, runtime, intel):
     info = dict(intel, indices={"qsv": 33, "vaapi": 64})
     configured = {"intel": {"targets": [info], "auto_backend": "vaapi"}}
     report, _, entries, text = execute(
-        parent, fake, runtime, "auto-indices", configured, [("intel", intel)], False, render_text=True
+        parent, fake, runtime, "auto-indices", configured, [("intel", intel)], False, render_text=True,
+        pci_ids="8086  Intel\n\t0abc  PCI IDs GPU\n",
     )
-    result = backend(report["gpus"][0])
+    gpu = report["gpus"][0]
+    assert (gpu["name"], gpu["name_source"]) == ("PCI IDs GPU", "pci.ids"), gpu
+    result = backend(gpu)
     assert result["auto_result"]["status"] == "unverified", result
     assert result["auto_result"]["failure"]["reason"] == "identity_unavailable", result
     assert {name: details["encoder_device_index"] for name, details in result["backends"].items()} == {
@@ -263,12 +275,12 @@ def check_auto_indices(parent, fake, runtime, intel):
     }, result
     assert sum(entry["event"] == "report" for entry in entries) == 6, entries
     assert all("auto" not in entry["args"] for entry in entries), entries
-    print("バックエンド間で番号が異なる場合、明示試験のみを実行することを確認")
+    print("Only explicit backend tests ran because the device indices differ")
     print(text, end="")
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="Test the parent CLI with fake probes.")
     parser.add_argument("--parent", type=Path, required=True)
     parser.add_argument("--fake", type=Path, required=True)
     args = parser.parse_args()
@@ -307,7 +319,7 @@ def main():
         )
         assert all(entry["event"].startswith("inventory_") for entry in entries), entries
         assert all(backend(row)["status"] == "not_tested" for row in report["gpus"]), report
-        print("一覧専用モードで符号化試験が開始されないことを確認")
+        print("Inventory-only mode ran no encode tests")
 
 
 if __name__ == "__main__":

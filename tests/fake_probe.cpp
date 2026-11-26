@@ -52,7 +52,7 @@ int device_index(const json& target, const std::string& backend) {
 
 json device(const json& target, int index) {
     return {
-        {"encoder_device_index", index}, {"name", "same GPU name"},
+        {"encoder_device_index", index}, {"name", target.value("name", "probe GPU name")},
         {"pci_bdf", target.at("bdf")}, {"luid", target.at("luid")}, {"drm_render_node", nullptr}
     };
 }

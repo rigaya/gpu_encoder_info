@@ -11,7 +11,7 @@ ffmpeg_nvenc_prefix="${FFMPEG_PROBE_NVENC_PREFIX:-}"
 build_root="${PROJECT_DIR}/.build"
 
 usage() {
-    echo '使い方: stage_dist.sh --platform=linux|windows --nvenc=PATH --qsvenc=PATH --vceenc=PATH [--build-root=PATH] [--ffmpeg-nvenc-prefix=PATH]'
+    echo 'Usage: stage_dist.sh --platform=linux|windows --nvenc=PATH --qsvenc=PATH --vceenc=PATH [--build-root=PATH] [--ffmpeg-nvenc-prefix=PATH]'
 }
 
 fail() {
@@ -28,20 +28,20 @@ for arg in "$@"; do
         --ffmpeg-nvenc-prefix=*) ffmpeg_nvenc_prefix="${arg#*=}" ;;
         --build-root=*) build_root="${arg#*=}" ;;
         --help|-h) usage; exit 0 ;;
-        *) fail "不明なオプション: $arg" ;;
+        *) fail "Unknown option: $arg" ;;
     esac
 done
 
 case "$platform" in
     linux|windows) ;;
-    *) usage >&2; fail "--platformにlinuxまたはwindowsを指定してください" ;;
+    *) usage >&2; fail "Set --platform to linux or windows" ;;
 esac
 
 for name in nvenc qsvenc vceenc; do
-    [[ -n "${!name}" && -d "${!name}" ]] || fail "--${name}に子のソースディレクトリを指定してください"
+    [[ -n "${!name}" && -d "${!name}" ]] || fail "Set --${name} to the encoder source directory"
     printf -v "$name" '%s' "$(realpath -- "${!name}")"
 done
-[[ -n "$build_root" ]] || fail "--build-rootには空でないパスを指定してください"
+[[ -n "$build_root" ]] || fail "Set --build-root to a non-empty path"
 build_root="$(realpath -m -- "$build_root")"
 
 license_src=(
@@ -55,13 +55,13 @@ license_src=(
 license_names=(gpu_encoder_info.txt NVEnc.txt QSVEnc.txt oneVPL.txt VCEEnc.txt nlohmann-json.txt)
 if [[ "$platform" == linux ]]; then
     [[ -n "$ffmpeg_nvenc_prefix" && -d "$ffmpeg_nvenc_prefix" ]] ||
-        fail "--ffmpeg-nvenc-prefixに診断用FFmpegのインストール先を指定してください"
+        fail "Set --ffmpeg-nvenc-prefix to the probe FFmpeg installation directory"
     ffmpeg_licenses="${ffmpeg_nvenc_prefix}/share/licenses/ffmpeg"
     license_src+=("${ffmpeg_licenses}/COPYING.LGPLv3" "${ffmpeg_licenses}/COPYING.GPLv3" "${PROJECT_DIR}/licenses/FFmpeg-source.txt")
     license_names+=(FFmpeg-LGPLv3.txt FFmpeg-GPLv3.txt FFmpeg-source.txt)
 fi
 for path in "${license_src[@]}"; do
-    [[ -f "$path" ]] || fail "ライセンス文書が見つかりません: $path"
+    [[ -f "$path" ]] || fail "License file not found: $path"
 done
 
 if [[ "$platform" == linux ]]; then
@@ -81,7 +81,7 @@ else
 fi
 
 for path in "${binaries[@]}"; do
-    [[ -f "$path" ]] || fail "実行ファイルが見つかりません: $path"
+    [[ -f "$path" ]] || fail "Executable not found: $path"
 done
 
 dist="${PROJECT_DIR}/dist/${platform}-x64"
@@ -90,4 +90,4 @@ install -m 755 -- "${binaries[@]}" "$dist"
 for i in "${!license_src[@]}"; do
     install -m 644 -- "${license_src[i]}" "${dist}/licenses/${license_names[i]}"
 done
-echo "配布ファイルを配置しました: $dist"
+echo "Staged the distribution in $dist"
