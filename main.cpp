@@ -137,7 +137,13 @@ std::string describe_failure(std::string_view reason, const json& failure) {
         for (char& c : detail) {
             if (c == '\r' || c == '\n') c = ' ';
         }
-        text += " (" + detail + ")";
+        const auto last = detail.find_last_not_of(" \t");
+        detail = last == std::string::npos ? std::string() : detail.substr(0, last + 1);
+        constexpr std::string_view period = "。";
+        if (detail.size() >= period.size() && detail.compare(detail.size() - period.size(), period.size(), period) == 0) {
+            detail.resize(detail.size() - period.size());
+        }
+        if (!detail.empty()) text += " (" + detail + ")";
     }
     return text;
 }
@@ -146,6 +152,18 @@ void print_codec_results(const json& backend, std::string_view continuation, con
     static constexpr const char* codecs[][2] = {{"h264", "H.264"}, {"hevc", "HEVC"}, {"av1", "AV1"}};
     const auto codes = backend.find("codecs");
     const auto details = backend.find("details");
+    const auto shared_backend = [&]() -> std::string_view {
+        if (!automatic) return {};
+        std::string_view shared;
+        for (const auto& codec : codecs) {
+            const auto used = automatic->find(codec[0]);
+            if (used == automatic->end() || !used->is_string()) return {};
+            const auto& value = used->get_ref<const std::string&>();
+            if (value.empty() || (!shared.empty() && shared != value)) return {};
+            shared = value;
+        }
+        return shared;
+    }();
     bool printed_success = false;
     std::vector<std::string> failures;
     if (codes != backend.end()) {
@@ -158,7 +176,7 @@ void print_codec_results(const json& backend, std::string_view continuation, con
             if (code != "encoded") {
                 label += " " + describe_failure(code, detail.value("failure", json(nullptr)));
             }
-            if (automatic) {
+            if (automatic && shared_backend.empty()) {
                 const auto used = automatic->find(codec[0]);
                 if (used != automatic->end() && used->is_string()) {
                     label += " (auto → " + used->get_ref<const std::string&>() + ")";
@@ -183,6 +201,7 @@ void print_codec_results(const json& backend, std::string_view continuation, con
             if (!reason.empty()) std::cout << "  " << describe_failure(reason, *failure);
         }
     }
+    if (!shared_backend.empty()) std::cout << (printed_success ? " " : "  ") << "(auto → " << shared_backend << ")";
     std::cout << '\n';
     for (const auto& line : failures) {
         std::cout << continuation << line << '\n';

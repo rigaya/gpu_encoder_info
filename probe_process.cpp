@@ -223,6 +223,59 @@ Json failure_json(const char* reason, const char* message, const Capture& captur
     };
 }
 
+#ifdef __linux__
+std::string_view loader_detail(std::string_view line, std::string_view category) {
+    if (line.substr(0, category.size()) == category) return line.substr(category.size());
+    const auto found = line.find(category);
+    if (found != std::string_view::npos && found >= 2 && line.substr(found - 2, 2) == ": ") {
+        return line.substr(found + category.size());
+    }
+    return {};
+}
+
+Json linux_loader_failure(const Capture& capture, const NativeResult& native) {
+    // glibcのローダーが診断を出して終了する場合に限り、子のstderrから欠落した名前を取得する。
+    if (native.exit_code != 127 || !capture.terminal.is_null()) return {};
+    constexpr std::string_view library_suffix = ": cannot open shared object file";
+    constexpr std::string_view undefined_symbol = "undefined symbol: ";
+    constexpr std::string_view symbol_separator = ": undefined symbol: ";
+    auto tail = std::string_view(capture.log_tail);
+    while (!tail.empty()) {
+        if (tail.back() == '\n') tail.remove_suffix(1);
+        const auto previous_line = tail.rfind('\n');
+        auto line = tail.substr(previous_line == std::string_view::npos ? 0 : previous_line + 1);
+        tail = tail.substr(0, previous_line == std::string_view::npos ? 0 : previous_line);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+
+        const auto library = loader_detail(line, "error while loading shared libraries: ");
+        const auto suffix = library.find(library_suffix);
+        if (suffix != std::string_view::npos && suffix > 0) {
+            auto failure = failure_json("library_missing", "子のローダーが共有ライブラリを開けなかった", capture, native);
+            failure["module"] = library.substr(0, suffix);
+            return failure;
+        }
+
+        const auto detail = loader_detail(line, "symbol lookup error: ");
+        const auto separator = detail.find(symbol_separator);
+        std::string_view symbol, module;
+        if (detail.substr(0, undefined_symbol.size()) == undefined_symbol) {
+            symbol = detail.substr(undefined_symbol.size());
+        } else if (separator != std::string_view::npos) {
+            module = detail.substr(0, separator);
+            symbol = detail.substr(separator + symbol_separator.size());
+        }
+        symbol = symbol.substr(0, symbol.find(", version "));
+        if (!symbol.empty()) {
+            auto failure = failure_json("symbol_missing", "子のローダーがシンボルを解決できなかった", capture, native);
+            if (!module.empty()) failure["module"] = module;
+            failure["symbol"] = symbol;
+            return failure;
+        }
+    }
+    return {};
+}
+#endif
+
 #ifdef _WIN32
 class Handle {
 public:
@@ -639,6 +692,9 @@ ProbeResult run_probe(const std::filesystem::path& executable, const std::vector
     if (native.reason) return {{}, failure_json(native.reason, "子との通信または待機に失敗した", capture, native)};
     if (!capture.terminal.is_null() && !capture.incomplete_line()) return {std::move(capture.terminal), {}};
 
+#ifdef __linux__
+    if (auto failure = linux_loader_failure(capture, native); !failure.is_null()) return {{}, std::move(failure)};
+#endif
     const bool crashed = !native.signal.is_null() || (!native.exit_code.is_null() && native.exit_code != 0);
     return {{}, failure_json(crashed ? "crash" : "protocol_error", "子が完全な最終行を返さなかった", capture, native)};
 }

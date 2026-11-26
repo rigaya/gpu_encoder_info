@@ -209,6 +209,9 @@ def check_baseline(parent, fake, runtime, gpu_rows, windows):
     ):
         assert sample in text, (sample, text)
     assert "部分成功" in text, text
+    assert "。)" not in text, text
+    if not windows:
+        assert "H.264 / HEVC / AV1 (auto → vaapi)" in text, text
     reasons = ("異常終了", "タイムアウト", "GPU不一致", "未照合", "ライブラリなし")
     for line in text.splitlines():
         if any(reason in line for reason in reasons) and any(codec in line for codec in ("H.264", "HEVC", "AV1")):

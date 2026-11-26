@@ -2,3 +2,5 @@
 /build/
 /.vs/
 *.user
+/.build/
+/dist/
