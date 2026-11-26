@@ -171,6 +171,7 @@ struct Trial {
 Trial observe(const ProbeResult& result, const Encoder& encoder, std::string_view backend,
               std::string_view codec, const Identity& target, const std::vector<Identity>& known) {
     Trial trial;
+    trial.details["elapsed_ms"] = result.elapsed_ms;
     if (!result.failure.is_null()) {
         trial.status = result.failure.at("reason").get<std::string>();
         trial.details["failure"] = result.failure;
@@ -303,7 +304,7 @@ Selection auto_selection(const std::vector<Selection>& selections,
 
 }
 
-void test_encoders(Json& gpus, const fs::path& probeDir, std::chrono::milliseconds timeout) {
+void test_encoders(Json& gpus, Json& probe_devices, const fs::path& probeDir, std::chrono::milliseconds timeout) {
     if (gpus.empty()) return;
     std::vector<Identity> known;
     known.reserve(gpus.size());
@@ -330,7 +331,9 @@ void test_encoders(Json& gpus, const fs::path& probeDir, std::chrono::millisecon
                 auto it = cache.find(key);
                 if (it == cache.end()) {
                     it = cache.emplace(key, run_probe(path, {"--probe-devices", "--backend", backend}, {}, timeout, "devices")).first;
+                    probe_devices[encoder.name][backend] = {{"elapsed_ms", it->second.elapsed_ms}, {"gpu_ids", Json::array()}};
                 }
+                probe_devices[encoder.name][backend]["gpu_ids"].push_back(gpu.at("id"));
                 const auto& listing = it->second;
                 auto selection = !listing.terminal.is_null() && listing.terminal.at("backend") != backend
                     ? Selection{nullptr, failure("protocol_error", "The device list has an unexpected backend.")}

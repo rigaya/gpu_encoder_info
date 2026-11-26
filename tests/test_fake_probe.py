@@ -3,6 +3,7 @@
 import argparse
 import collections
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -41,6 +42,54 @@ def backend(gpu):
         if name != expected:
             assert result["status"] == "not_applicable", result
     return gpu["encoders"][expected]
+
+
+def milliseconds(value):
+    assert type(value) in (int, float) and math.isfinite(value) and value >= 0, value
+    return value
+
+
+def check_timing(report, entries, inventory_only):
+    total = milliseconds(report["elapsed_ms"])
+    inventory = milliseconds(report["inventory_elapsed_ms"])
+    tests = milliseconds(report["test_elapsed_ms"])
+    assert inventory + tests <= total + 1e-6, report
+
+    inventory_probes = report["inventory_probes"]
+    expected_inventory = {"nvenc"} if any(entry["event"] == "inventory_start" for entry in entries) else set()
+    assert set(inventory_probes) == expected_inventory, inventory_probes
+    for timing in inventory_probes.values():
+        assert milliseconds(timing["elapsed_ms"]) <= inventory, timing
+
+    backends = collections.defaultdict(list)
+    reports = 0
+    for gpu in report["gpus"]:
+        encoder = ENCODERS[gpu["vendor"]]
+        result = backend(gpu)
+        explicit = result.get("backends", {})
+        for name in explicit:
+            backends[encoder, name].append(gpu["id"])
+        trials = list(explicit.values())
+        if "auto_result" in result:
+            trials.append(result["auto_result"])
+        for trial in trials:
+            for details in trial["details"].values():
+                assert milliseconds(details["elapsed_ms"]) <= tests, details
+                reports += 1
+    assert reports == sum(entry["event"] == "report" for entry in entries), report
+
+    listed = {
+        (encoder, name)
+        for encoder, timings in report["probe_devices"].items()
+        for name in timings
+    }
+    assert listed == set(backends), report["probe_devices"]
+    for encoder, timings in report["probe_devices"].items():
+        for name, timing in timings.items():
+            assert timing["gpu_ids"] == backends[encoder, name], timing
+            assert milliseconds(timing["elapsed_ms"]) <= tests, timing
+    if inventory_only:
+        assert tests == 0 and report["probe_devices"] == {}, report
 
 
 def check_calls(entries, windows):
@@ -129,10 +178,12 @@ def execute(parent, fake, runtime, name, configured, gpu_rows, windows, render_t
     report = json.loads(run(executable, [*args, "--json"]))
     entries = [json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines()]
     listed = check_calls(entries, windows)
+    check_timing(report, entries, inventory_only)
     if not windows and any(vendor == "nvidia" for vendor, _ in gpu_rows):
         order = [entry["event"] for entry in entries]
         assert order[:2] == ["inventory_start", "inventory_done"], order
     text = run(executable, args) if render_text else ""
+    assert "elapsed" not in text.lower(), text
     return report, listed, entries, text
 
 
@@ -182,6 +233,7 @@ def check_baseline(parent, fake, runtime, gpu_rows, windows):
             assert selected["codecs"] == dict(zip(CODECS, ("crash", "timeout", "library_missing"))), row
             assert selected["details"]["h264"]["failure"]["stage"] == "encode", row
             assert selected["details"]["hevc"]["failure"]["stage"] == "encode", row
+            assert selected["details"]["hevc"]["elapsed_ms"] >= (2950 if windows else 950), row
             assert selected["details"]["av1"]["failure"]["module"] == "fixture-driver.dll", row
         else:
             if vendor == "nvidia":

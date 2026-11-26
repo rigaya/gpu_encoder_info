@@ -11,6 +11,7 @@
 struct ProbeResult {
     nlohmann::json terminal;
     nlohmann::json failure;
+    double elapsed_ms = 0;
 };
 
 // 子の最終行と、親が観測した起動・通信の失敗をそれぞれ返す。

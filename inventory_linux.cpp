@@ -303,9 +303,10 @@ void linux_memory(const PciDevice& device, int fd, json& vram, json& diagnostics
     }
 }
 
-void cuda_inventory(json& gpus, json& diagnostics, const fs::path& probe_dir, std::chrono::milliseconds timeout) {
+void cuda_inventory(json& gpus, json& diagnostics, json& probes, const fs::path& probe_dir, std::chrono::milliseconds timeout) {
     if (std::none_of(gpus.begin(), gpus.end(), [](const auto& g) { return g.at("vendor") == "nvidia"; })) return;
-    auto result = run_probe(probe_dir / "nvencc-probe", {"--probe-inventory"}, {}, timeout, "inventory");
+    const auto result = run_probe(probe_dir / "nvencc-probe", {"--probe-inventory"}, {}, timeout, "inventory");
+    probes["nvenc"] = {{"elapsed_ms", result.elapsed_ms}};
     if (!result.failure.is_null() || (!result.terminal.is_null() && !result.terminal.at("failure").is_null())) {
         auto detail = result.failure.is_null() ? result.terminal.at("failure") : result.failure;
         detail["source"] = "cuda";
@@ -362,7 +363,7 @@ void cuda_inventory(json& gpus, json& diagnostics, const fs::path& probe_dir, st
 
 }
 
-void inventory_linux(json& gpus, json& diagnostics, std::string& status, const fs::path& sysfs,
+void inventory_linux(json& gpus, json& diagnostics, json& probes, std::string& status, const fs::path& sysfs,
                      const fs::path& dev, const fs::path& probe_dir, std::chrono::milliseconds timeout) {
     std::map<std::string, PciDevice> pci;
     std::error_code pci_error;
@@ -423,7 +424,7 @@ void inventory_linux(json& gpus, json& diagnostics, std::string& status, const f
             {"identity", std::move(identity)}, {"vram", std::move(vram)}
         });
     }
-    cuda_inventory(gpus, diagnostics, probe_dir, timeout);
+    cuda_inventory(gpus, diagnostics, probes, probe_dir, timeout);
 
     std::error_code error;
     if (sysfs == "/sys" && fs::exists(dev / "dxg", error)) {

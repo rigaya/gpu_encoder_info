@@ -668,9 +668,8 @@ NativeResult run_native(const std::filesystem::path& executable, const std::vect
     return result;
 }
 #endif
-} // namespace
 
-ProbeResult run_probe(const std::filesystem::path& executable, const std::vector<std::string>& args,
+ProbeResult run_probe_impl(const std::filesystem::path& executable, const std::vector<std::string>& args,
     std::string_view input, std::chrono::milliseconds timeout, std::string_view expectedType) {
     Capture capture(expectedType);
     const auto validArgument = [](const std::string& value) { return value.find('\0') == std::string::npos; };
@@ -708,6 +707,17 @@ ProbeResult run_probe(const std::filesystem::path& executable, const std::vector
 #endif
     const bool crashed = !native.signal.is_null() || (!native.exit_code.is_null() && native.exit_code != 0);
     return {{}, failure_json(crashed ? "crash" : "protocol_error", "Child did not return a complete final response", capture, native)};
+}
+
+} // namespace
+
+ProbeResult run_probe(const std::filesystem::path& executable, const std::vector<std::string>& args,
+    std::string_view input, std::chrono::milliseconds timeout, std::string_view expectedType) {
+    // タイムアウト時の回収や起動失敗も、親が待った時間として含める。
+    const auto start = Clock::now();
+    auto result = run_probe_impl(executable, args, input, timeout, expectedType);
+    result.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    return result;
 }
 
 std::filesystem::path executable_directory() {

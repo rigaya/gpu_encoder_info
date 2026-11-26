@@ -253,6 +253,11 @@ void print_encoders(tostream& out, const json& encoders) {
 }
 
 int run(int argc, TCHAR** argv) {
+    using Clock = std::chrono::steady_clock;
+    const auto elapsed_since = [](Clock::time_point start) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    };
+    const auto start = Clock::now();
     Options options;
     if (!parse(argc, argv, options)) return 2;
     if (options.help) {
@@ -275,12 +280,15 @@ int run(int argc, TCHAR** argv) {
 
     auto gpus = json::array();
     auto diagnostics = json::array();
+    auto inventory_probes = json::object();
+    auto probe_devices = json::object();
+    const auto inventory_start = Clock::now();
     std::string status = "complete";
     try {
 #ifdef _WIN32
         inventory_windows(gpus, diagnostics, status);
 #else
-        inventory_linux(gpus, diagnostics, status, options.sysfs, options.dev, probe_dir, options.timeout);
+        inventory_linux(gpus, diagnostics, inventory_probes, status, options.sysfs, options.dev, probe_dir, options.timeout);
 #endif
     } catch (const std::exception& error) {
         status = gpus.empty() ? "failed" : "partial";
@@ -297,19 +305,25 @@ int run(int argc, TCHAR** argv) {
             {"vceenc", {{"status", vendor == "amd" ? "not_tested" : "not_applicable"}}}
         };
     }
+    const auto inventory_elapsed_ms = elapsed_since(inventory_start);
+    double test_elapsed_ms = 0;
     bool test_error = false;
-    if (!options.inventory_only && status != "failed") {
+    if (!options.inventory_only && status != "failed" && !gpus.empty()) {
+        const auto test_start = Clock::now();
         try {
-            test_encoders(gpus, probe_dir, options.timeout);
+            test_encoders(gpus, probe_devices, probe_dir, options.timeout);
         } catch (const std::exception& error) {
             test_error = true;
             diagnostics.push_back({{"source", "encoder_test"}, {"reason", "test_failed"},
                 {"message", "Could not complete the encoder tests"}, {"details", {{"error", error.what()}}}});
         }
+        test_elapsed_ms = elapsed_since(test_start);
     }
     bool written = true;
     if (options.json_output) {
         const json report = {{"schema_version", 1}, {"inventory_status", status},
+            {"elapsed_ms", elapsed_since(start)}, {"inventory_elapsed_ms", inventory_elapsed_ms}, {"test_elapsed_ms", test_elapsed_ms},
+            {"inventory_probes", std::move(inventory_probes)}, {"probe_devices", std::move(probe_devices)},
             {"gpus", std::move(gpus)}, {"diagnostics", std::move(diagnostics)}};
         std::cout << report.dump(2, ' ', false, json::error_handler_t::replace) << '\n';
     } else {
