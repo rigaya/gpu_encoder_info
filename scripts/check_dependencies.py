@@ -8,7 +8,7 @@ import struct
 import subprocess
 import sys
 
-BINARIES = ("gpu-encoder-info", "nvencc-probe", "qsvencc-probe", "vceencc-probe")
+BINARIES = ("gpu_encoder_info", "nvencc-probe", "qsvencc-probe", "vceencc-probe")
 SYSTEM_DLLS = frozenset("""
     advapi32.dll avifil32.dll bcrypt.dll cfgmgr32.dll combase.dll comctl32.dll
     comdlg32.dll crypt32.dll d3d9.dll d3d11.dll d3d12.dll dxcore.dll dxgi.dll
@@ -105,7 +105,7 @@ def windows_dependencies(path, name):
         dll = dependency.lower()
         if (
             dll in DRIVER_DLLS.get(name, ())
-            or (name != "gpu-encoder-info" and FFMPEG_DLL.fullmatch(dll))
+            or (name != "gpu_encoder_info" and FFMPEG_DLL.fullmatch(dll))
             or (name == "nvencc-probe" and NPP_DLL.fullmatch(dll))
         ):
             continue
@@ -140,7 +140,7 @@ def main():
     folder = args.directory
     if not folder.is_dir():
         parser.error(f"配布ディレクトリがありません {folder}")
-    platform = args.platform or ("windows" if (folder / "gpu-encoder-info.exe").is_file() else "linux")
+    platform = args.platform or ("windows" if (folder / "gpu_encoder_info.exe").is_file() else "linux")
     inspect = windows_dependencies if platform == "windows" else linux_dependencies
     suffix = ".exe" if platform == "windows" else ""
     failed = False

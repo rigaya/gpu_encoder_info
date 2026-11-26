@@ -65,14 +65,14 @@ jobs="${jobs:-$(nproc)}"
 [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || fail "--jobsには正の整数を指定してください"
 
 license_src=(
-    "${PROJECT_DIR}/gpu-encoder-info_license.txt"
+    "${PROJECT_DIR}/gpu_encoder_info_license.txt"
     "${nvenc}/NVEnc_license.txt"
     "${qsvenc}/license.txt"
     "${qsvenc}/libvpl/LICENSE"
     "${vceenc}/VCEEnc_license.txt"
     "${PROJECT_DIR}/licenses/nlohmann-json.txt"
 )
-license_names=(gpu-encoder-info.txt NVEnc.txt QSVEnc.txt oneVPL.txt VCEEnc.txt nlohmann-json.txt)
+license_names=(gpu_encoder_info.txt NVEnc.txt QSVEnc.txt oneVPL.txt VCEEnc.txt nlohmann-json.txt)
 if [[ "$platform" == linux ]]; then
     license_src+=("${ffmpeg_source}/COPYING.LGPLv3" "${ffmpeg_source}/COPYING.GPLv3")
     license_names+=(FFmpeg-LGPLv3.txt FFmpeg-GPLv3.txt)
@@ -110,7 +110,7 @@ build_linux() {
         --build-root="$ffmpeg_build_root" --jobs="$jobs"
     local nvenc_pc="${ffmpeg_build_root}/nvenc/build/lib/pkgconfig"
     local vaapi_pc="${ffmpeg_build_root}/vaapi/build/lib/pkgconfig"
-    build_meson "$PROJECT_DIR" "${build_root}/build_gpu_encoder_info" gpu-encoder-info
+    build_meson "$PROJECT_DIR" "${build_root}/build_gpu_encoder_info" gpu_encoder_info
     build_meson "$nvenc" "${build_root}/build_nvenc_probe" nvencc-probe \
         -Dnvenc_probe=true -Dnvenc_dev_ptx=false -Dnvenc_cuda_cc= \
         "-Dnvenc_cuda_dir=${CUDA_PATH:-}" "--pkg-config-path=${nvenc_pc}"
@@ -126,7 +126,7 @@ build_windows() (
 
     local vcvars="${VCVARS64:-C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat}"
     local solutions=(
-        "${PROJECT_DIR}/gpu-encoder-info.sln" "${nvenc}/NVEnc.sln"
+        "${PROJECT_DIR}/gpu_encoder_info.sln" "${nvenc}/NVEnc.sln"
         "${qsvenc}/QSVEnc.sln" "${vceenc}/VCEEnc.sln"
     )
     local configs=(Release RelProbe ReleaseProbe RelProbe)
@@ -155,7 +155,7 @@ build_windows() (
 if [[ "$platform" == linux ]]; then
     build_linux
     binaries=(
-        "${build_root}/build_gpu_encoder_info/gpu-encoder-info"
+        "${build_root}/build_gpu_encoder_info/gpu_encoder_info"
         "${build_root}/build_nvenc_probe/nvencc-probe"
         "${build_root}/build_qsvenc_probe/qsvencc-probe"
         "${build_root}/build_vceenc_probe/vceencc-probe"
@@ -164,7 +164,7 @@ else
     [[ "${VCVARS64:-}" != *[\"$'\r\n']* ]] || fail "VCVARS64のパスに使用できない文字があります"
     build_windows
     binaries=(
-        "${PROJECT_DIR}/_build/x64/Release/gpu-encoder-info.exe"
+        "${PROJECT_DIR}/_build/x64/Release/gpu_encoder_info.exe"
         "${nvenc}/_build/x64/RelProbe/nvencc-probe.exe"
         "${qsvenc}/_build/x64/ReleaseProbe/qsvencc-probe.exe"
         "${vceenc}/_build/x64/RelProbe/vceencc-probe.exe"

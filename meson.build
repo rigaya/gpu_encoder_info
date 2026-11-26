@@ -1,4 +1,4 @@
-project('gpu-encoder-info', 'cpp', version: '0.1.0', default_options: ['cpp_std=c++17', 'warning_level=2'])
+project('gpu_encoder_info', 'cpp', version: '0.1.0', default_options: ['cpp_std=c++17', 'warning_level=2'])
 
 cpp = meson.get_compiler('cpp')
 sources = ['main.cpp', 'probe_process.cpp', 'encoder_test.cpp']
@@ -14,4 +14,4 @@ else
   link_args += ['-static-libstdc++', '-static-libgcc']
 endif
 
-executable('gpu-encoder-info', sources, dependencies: deps, cpp_args: args, link_args: link_args, install: true)
+executable('gpu_encoder_info', sources, dependencies: deps, cpp_args: args, link_args: link_args, install: true)

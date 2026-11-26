@@ -16,8 +16,8 @@ def main():
     if args.timeout < 1:
         parser.error("制限時間には正の秒数を指定してください")
     folder = args.directory.resolve()
-    platform = args.platform or ("windows" if (folder / "gpu-encoder-info.exe").is_file() else "linux")
-    executable = folder / ("gpu-encoder-info.exe" if platform == "windows" else "gpu-encoder-info")
+    platform = args.platform or ("windows" if (folder / "gpu_encoder_info.exe").is_file() else "linux")
+    executable = folder / ("gpu_encoder_info.exe" if platform == "windows" else "gpu_encoder_info")
     try:
         result = subprocess.run(
             [executable, "--json"], cwd=folder, capture_output=True, timeout=args.timeout

@@ -323,7 +323,7 @@ private:
 bool make_pipe(Handle& parent, Handle& child, bool parent_reads) {
     // 親側だけ非ブロッキングにし、子の標準入出力は通常のパイプとして扱う。
     static std::atomic<uint64_t> serial{0};
-    const auto name = L"\\\\.\\pipe\\gpu-encoder-info-" + std::to_wstring(GetCurrentProcessId())
+    const auto name = L"\\\\.\\pipe\\gpu_encoder_info-" + std::to_wstring(GetCurrentProcessId())
         + L"-" + std::to_wstring(serial.fetch_add(1));
     parent.reset(CreateNamedPipeW(name.c_str(),
         (parent_reads ? PIPE_ACCESS_INBOUND : PIPE_ACCESS_OUTBOUND) | FILE_FLAG_FIRST_PIPE_INSTANCE,

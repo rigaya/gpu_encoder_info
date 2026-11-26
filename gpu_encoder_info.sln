@@ -1,6 +1,6 @@
 ﻿Microsoft Visual Studio Solution File, Format Version 12.00
 # Visual Studio Version 17
-Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "gpu-encoder-info", "gpu-encoder-info.vcxproj", "{BD93DA03-5207-4B00-BFA6-9060339F6583}"
+Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "gpu_encoder_info", "gpu_encoder_info.vcxproj", "{BD93DA03-5207-4B00-BFA6-9060339F6583}"
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution

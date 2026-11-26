@@ -245,7 +245,7 @@ int run(const std::vector<std::string>& args) {
     Options options;
     if (!parse(args, options)) return 2;
     if (options.help) {
-        std::cout << "Usage: gpu-encoder-info [--inventory-only] [--json] [--timeout SECONDS]\n";
+        std::cout << "Usage: gpu_encoder_info [--inventory-only] [--json] [--timeout SECONDS]\n";
         return 0;
     }
 
