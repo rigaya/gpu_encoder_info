@@ -46,10 +46,12 @@
     <ClCompile Include="main.cpp" />
     <ClCompile Include="inventory_windows.cpp" />
     <ClCompile Include="probe_process.cpp" />
+    <ClCompile Include="encoder_test.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="inventory.h" />
     <ClInclude Include="probe_process.h" />
+    <ClInclude Include="encoder_test.h" />
     <ClInclude Include="rgy_gpu_inventory.h" />
     <ClInclude Include="json\json.hpp" />
   </ItemGroup>

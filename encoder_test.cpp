@@ -1,0 +1,358 @@
+﻿#include "encoder_test.h"
+#include "probe_process.h"
+#include "rgy_gpu_inventory.h"
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <cstdint>
+#include <limits>
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace {
+using Json = nlohmann::json;
+namespace fs = std::filesystem;
+
+constexpr std::array<const char*, 3> codecs = {"h264", "hevc", "av1"};
+constexpr int width = 320;
+constexpr int height = 240;
+constexpr int frame_count = 4;
+#ifdef _WIN32
+constexpr const char* null_device = "NUL";
+constexpr const char* executable_suffix = "-probe.exe";
+#else
+constexpr const char* null_device = "/dev/null";
+constexpr const char* executable_suffix = "-probe";
+#endif
+
+struct Encoder {
+    const char* vendor;
+    const char* name;
+    const char* executable;
+    std::vector<const char*> backends;
+};
+
+const std::array<Encoder, 3> encoders = {{
+    {"nvidia", "nvenc", "nvencc", {"nvenc"}},
+#ifdef _WIN32
+    {"intel", "qsvenc", "qsvencc", {"qsv"}},
+    {"amd", "vceenc", "vceencc", {"amf"}}
+#else
+    {"intel", "qsvenc", "qsvencc", {"qsv", "vaapi"}},
+    {"amd", "vceenc", "vceencc", {"amf", "vaapi"}}
+#endif
+}};
+
+std::string nv12_input() {
+    constexpr auto y_size = width * height;
+    constexpr auto frame_size = y_size * 3 / 2;
+    std::string input(frame_size * frame_count, static_cast<char>(128));
+    for (int i = 0; i < frame_count; ++i) {
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                input[i * frame_size + y * width + x] = static_cast<char>((x + y + i * 8) & 255);
+            }
+        }
+    }
+    return input;
+}
+
+std::string_view text_value(const Json& row, const char* key) {
+    const auto it = row.find(key);
+    return it != row.end() && it->is_string() ? it->get_ref<const std::string&>() : std::string_view{};
+}
+
+struct Identity {
+    std::optional<std::string> bdf;
+    std::optional<uint64_t> luid;
+};
+
+Identity identity(const Json& row) {
+    Identity id;
+    id.bdf = rgy_gpu_inventory::normalize_pci_bdf(text_value(row, "pci_bdf"));
+#ifdef _WIN32
+    const auto value = text_value(row, "luid");
+    if (value.size() == 16) {
+        uint64_t parsed = 0;
+        const auto end = value.data() + value.size();
+        const auto result = std::from_chars(value.data(), end, parsed, 16);
+        if (result.ec == std::errc() && result.ptr == end) id.luid = parsed;
+    }
+#endif
+    return id;
+}
+
+enum class Match { same, different, unknown };
+
+Match compare(const Identity& expected, const Identity& observed) {
+    const bool bdf = expected.bdf && observed.bdf;
+    const bool luid = expected.luid && observed.luid;
+    if ((bdf && expected.bdf != observed.bdf) || (luid && expected.luid != observed.luid)) {
+        return Match::different;
+    }
+    return bdf || luid ? Match::same : Match::unknown;
+}
+
+Json failure(const char* reason, const char* message) {
+    return {
+        {"stage", nullptr}, {"reason", reason}, {"api", nullptr}, {"code", nullptr},
+        {"message", message}, {"module", nullptr}, {"symbol", nullptr}
+    };
+}
+
+struct Selection {
+    Json index;
+    Json error;
+};
+
+Selection select_device(const ProbeResult& probe, const Identity& target,
+                        const std::vector<Identity>& known) {
+    if (!probe.failure.is_null()) return {nullptr, probe.failure};
+    const auto& listing = probe.terminal.at("devices");
+    const Json* matched = nullptr;
+    bool unknown = !target.bdf && !target.luid;
+    for (const auto& candidate : listing) {
+        const auto id = identity(candidate);
+        const auto match = compare(target, id);
+        unknown |= match == Match::unknown;
+        if (match != Match::same) continue;
+        if (matched || std::count_if(known.begin(), known.end(), [&](const Identity& other) {
+            return compare(other, id) == Match::same;
+        }) != 1) {
+            return {nullptr, failure("identity_unavailable", "同じ識別子に複数のGPU候補があります。")};
+        }
+        matched = &candidate;
+    }
+    if (!matched) {
+        if (!probe.terminal.at("failure").is_null()) return {nullptr, probe.terminal.at("failure")};
+        return unknown
+            ? Selection{nullptr, failure("identity_unavailable", "GPU識別子を照合できませんでした。")}
+            : Selection{nullptr, failure("device_not_visible", "診断子の一覧に対象GPUがありません。")};
+    }
+
+    const auto& index = matched->at("encoder_device_index");
+    if (index.get<uint64_t>() > static_cast<uint64_t>((std::numeric_limits<int>::max)()) ||
+        std::count_if(listing.begin(), listing.end(), [&](const Json& row) {
+            return row.at("encoder_device_index") == index;
+        }) != 1) {
+        return {nullptr, failure("identity_unavailable", "診断子のデバイス番号を一意に特定できませんでした。")};
+    }
+    return {index, nullptr};
+}
+
+std::vector<std::string> report_args(const Encoder& encoder, const char* backend, const Json& index,
+                                     const char* codec) {
+    std::vector<std::string> args = {"--probe-report", "-d", std::to_string(index.get<int>())};
+    if (std::string_view(encoder.name) != "nvenc") {
+        args.insert(args.end(), {"--backend", backend});
+    }
+    args.insert(args.end(), {
+        "-c", codec, "--raw", "--input-csp", "nv12", "--input-res", "320x240",
+        "--fps", "30", "-i", "-", "-o", null_device, "--output-format", "raw"
+    });
+    return args;
+}
+
+struct Trial {
+    std::string status;
+    Json details = {
+        {"target_verified", false}, {"failure", nullptr}, {"warnings", Json::array()},
+        {"device", nullptr}, {"frames", 0}, {"bytes", 0}, {"build", nullptr},
+        {"backend_requested", nullptr}, {"backend_used", nullptr}
+    };
+};
+
+Trial observe(const ProbeResult& result, const Encoder& encoder, std::string_view backend,
+              std::string_view codec, const Identity& target, const std::vector<Identity>& known) {
+    Trial trial;
+    if (!result.failure.is_null()) {
+        trial.status = result.failure.at("reason").get<std::string>();
+        trial.details["failure"] = result.failure;
+        return trial;
+    }
+    const auto& row = result.terminal;
+    for (const auto* key : {"failure", "warnings", "device", "frames", "bytes", "build", "backend_requested", "backend_used"}) {
+        trial.details[key] = row.at(key);
+    }
+    const auto observed = identity(row.at("device"));
+    auto match = compare(target, observed);
+    if (match == Match::same && std::count_if(known.begin(), known.end(), [&](const Identity& other) {
+        return compare(other, observed) == Match::same;
+    }) != 1) {
+        match = Match::unknown;
+    }
+    trial.details["target_verified"] = match == Match::same;
+    const auto observed_codec = text_value(row, "codec");
+    const auto requested_backend = text_value(row, "backend_requested");
+    const auto used_backend = text_value(row, "backend_used");
+    const auto encoded = row.at("status") == "encoded";
+    const auto expected_backend = backend == "auto"
+        ? std::any_of(encoder.backends.begin(), encoder.backends.end(), [&](const char* candidate) { return used_backend == candidate; })
+        : used_backend == backend;
+
+    // 応答の経路が要求と食い違った場合は、出力があっても試験の成功とみなさない。
+    if (match == Match::different) {
+        trial.status = "device_mismatch";
+        if (!row.at("failure").is_null()) trial.details["child_failure"] = row.at("failure");
+        trial.details["failure"] = failure("device_mismatch", "符号化試験で開いたGPUが対象GPUと一致しません。");
+    } else if ((!observed_codec.empty() && observed_codec != codec) ||
+               (!requested_backend.empty() && requested_backend != backend) ||
+               (!used_backend.empty() && !expected_backend) ||
+               (encoded && (observed_codec != codec || requested_backend != backend || !expected_backend))) {
+        trial.status = "protocol_error";
+        if (!row.at("failure").is_null()) trial.details["child_failure"] = row.at("failure");
+        trial.details["failure"] = failure("protocol_error", "応答のコーデックまたはバックエンドが試験要求と一致しません。");
+    } else if (encoded && !row.at("failure").is_null()) {
+        trial.status = "protocol_error";
+        trial.details["child_failure"] = row.at("failure");
+        trial.details["failure"] = failure("protocol_error", "成功の応答に失敗情報が含まれています。");
+    } else if (encoded && (row.at("frames") == 0 || row.at("bytes") == 0)) {
+        trial.status = "no_output";
+        trial.details["failure"] = failure("no_output", "圧縮された映像データを確認できませんでした。");
+    } else if (encoded && match == Match::unknown) {
+        trial.status = "unverified";
+        trial.details["failure"] = failure("identity_unavailable", "符号化試験で開いたGPUを照合できませんでした。");
+    } else {
+        trial.status = row.at("status").get<std::string>();
+        if (!encoded && row.at("failure").is_null()) {
+            trial.details["failure"] = failure(trial.status.c_str(), nullptr);
+        }
+    }
+    return trial;
+}
+
+Json run_backend(const fs::path& path, const Encoder& encoder, const char* backend,
+                 const Selection& selection, const Identity& target, const std::vector<Identity>& known,
+                 std::string_view input, std::chrono::milliseconds timeout) {
+    Json aggregate = {
+        {"status", "failed"}, {"target_verified", false}, {"encoder_device_index", selection.index},
+        {"codecs", Json::object()}, {"failure", selection.error}, {"details", Json::object()}
+    };
+    if (selection.index.is_null()) {
+        if (text_value(selection.error, "reason") == "identity_unavailable") aggregate["status"] = "unverified";
+        return aggregate;
+    }
+
+    bool verified = false;
+    bool encoded = false;
+    bool warning = false;
+    Json unverified_failure;
+    for (const auto* codec : codecs) {
+        const auto result = run_probe(path, report_args(encoder, backend, selection.index, codec), input, timeout, "result");
+        auto trial = observe(result, encoder, backend, codec, target, known);
+        verified |= trial.details.at("target_verified").get<bool>();
+        if (trial.status == "encoded") {
+            encoded = true;
+            warning |= !trial.details.at("warnings").empty();
+        } else if (trial.status == "unverified") {
+            unverified_failure = trial.details.at("failure");
+        }
+        if (aggregate.at("failure").is_null() && !trial.details.at("failure").is_null()) {
+            aggregate["failure"] = trial.details.at("failure");
+        }
+        aggregate["codecs"][codec] = trial.status;
+        aggregate["details"][codec] = std::move(trial.details);
+    }
+    aggregate["target_verified"] = verified;
+    if (encoded) {
+        aggregate["status"] = warning ? "partial" : "available";
+        aggregate["failure"] = nullptr;
+    } else if (!unverified_failure.is_null()) {
+        aggregate["status"] = "unverified";
+        aggregate["failure"] = std::move(unverified_failure);
+    }
+    return aggregate;
+}
+
+Selection auto_selection(const std::vector<Selection>& selections,
+                         const std::vector<const ProbeResult*>& listings, const Identity& target) {
+    const auto first = std::find_if(selections.begin(), selections.end(), [](const Selection& selection) {
+        return !selection.index.is_null();
+    });
+    if (first == selections.end()) {
+        const auto uncertain = std::find_if(selections.begin(), selections.end(), [](const Selection& selection) {
+            return text_value(selection.error, "reason") == "identity_unavailable";
+        });
+        return uncertain != selections.end() ? *uncertain : selections.front();
+    }
+    if (std::any_of(selections.begin(), selections.end(), [&](const Selection& selection) {
+        return !selection.index.is_null() && selection.index != first->index;
+    })) {
+        return {nullptr, failure("identity_unavailable", "自動選択の各バックエンドで対象GPUの番号が異なります。")};
+    }
+    // 自動選択の経路が変わっても、別GPUを指すと分かっている番号は渡さない。
+    for (const auto* listing : listings) {
+        if (listing->terminal.is_null()) continue;
+        bool found = false;
+        for (const auto& row : listing->terminal.at("devices")) {
+            if (row.at("encoder_device_index") != first->index) continue;
+            if (found || compare(target, identity(row)) != Match::same) {
+                return {nullptr, failure("identity_unavailable", "自動選択で対象GPUを一意に指定できません。")};
+            }
+            found = true;
+        }
+    }
+    return *first;
+}
+
+}
+
+void test_encoders(Json& gpus, const fs::path& probeDir, std::chrono::milliseconds timeout) {
+    if (gpus.empty()) return;
+    std::vector<Identity> known;
+    known.reserve(gpus.size());
+    for (const auto& gpu : gpus) known.push_back(identity(gpu.at("identity")));
+    const auto input = nv12_input();
+
+    // 一覧は診断子とバックエンドの組み合わせごとに一度だけ取得する。
+    std::map<std::pair<std::string, std::string>, ProbeResult> cache;
+    for (size_t i = 0; i < gpus.size(); ++i) {
+        auto& gpu = gpus[i];
+        for (const auto& encoder : encoders) {
+            auto& summary = gpu["encoders"][encoder.name];
+            if (gpu.at("vendor") != encoder.vendor) {
+                summary = {{"status", "not_applicable"}};
+                continue;
+            }
+
+            const auto path = probeDir / (std::string(encoder.executable) + executable_suffix);
+            auto backends = Json::object();
+            std::vector<Selection> selections;
+            std::vector<const ProbeResult*> listings;
+            for (const auto* backend : encoder.backends) {
+                const auto key = std::make_pair(std::string(encoder.name), std::string(backend));
+                auto it = cache.find(key);
+                if (it == cache.end()) {
+                    it = cache.emplace(key, run_probe(path, {"--probe-devices", "--backend", backend}, {}, timeout, "devices")).first;
+                }
+                const auto& listing = it->second;
+                auto selection = !listing.terminal.is_null() && listing.terminal.at("backend") != backend
+                    ? Selection{nullptr, failure("protocol_error", "一覧のバックエンドが試験要求と一致しません。")}
+                    : select_device(listing, known[i], known);
+                listings.push_back(&listing);
+                selections.push_back(std::move(selection));
+                backends[backend] = run_backend(path, encoder, backend, selections.back(), known[i], known, input, timeout);
+            }
+
+            summary = {{"status", backends.at(encoder.backends.front()).at("status")}, {"backends", std::move(backends)}};
+            if (encoder.backends.size() > 1) {
+                const auto selection = auto_selection(selections, listings, known[i]);
+                auto result = run_backend(path, encoder, "auto", selection, known[i], known, input, timeout);
+                Json selected = Json::object();
+                for (const auto* codec : codecs) {
+                    if (result.at("details").contains(codec)) {
+                        selected[codec] = result.at("details").at(codec).at("backend_used");
+                    }
+                }
+                summary["status"] = result.at("status");
+                summary["auto"] = std::move(selected);
+                summary["auto_result"] = std::move(result);
+            }
+        }
+    }
+}

@@ -1,0 +1,311 @@
+﻿"""親CLIを偽の診断子で検証する。"""
+
+import argparse
+import collections
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+CODECS = ("h264", "hevc", "av1")
+ENCODERS = {"nvidia": "nvenc", "intel": "qsvenc", "amd": "vceenc"}
+CHILDREN = {"nvidia": "nvencc-probe", "intel": "qsvencc-probe", "amd": "vceencc-probe"}
+VENDORS = {"nvidia": 0x10DE, "intel": 0x8086, "amd": 0x1002}
+NATIVE = {"nvidia": "nvenc", "intel": "qsv", "amd": "amf"}
+
+
+def target(bdf, index, luid=None, actions=None):
+    return {"bdf": bdf, "luid": luid, "index": index, "actions": actions or {}}
+
+
+def windows_path(path):
+    if os.name == "nt":
+        return str(path)
+    return subprocess.check_output(["wslpath", "-w", path], text=True).strip()
+
+
+def run(parent, args):
+    completed = subprocess.run(
+        [parent, *args], capture_output=True, timeout=30, cwd=parent.parent, check=False
+    )
+    assert completed.returncode == 0, (completed.returncode, completed.stdout, completed.stderr)
+    return completed.stdout.decode("utf-8").replace("\r\n", "\n")
+
+
+def backend(gpu):
+    expected = ENCODERS[gpu["vendor"]]
+    assert set(gpu["encoders"]) == set(ENCODERS.values()), gpu
+    for name, result in gpu["encoders"].items():
+        if name != expected:
+            assert result["status"] == "not_applicable", result
+    return gpu["encoders"][expected]
+
+
+def check_calls(entries, windows):
+    listed = collections.Counter()
+    sizes = set()
+    processes = set()
+    sequence = []
+    for entry in entries:
+        event = entry["event"]
+        args = entry["args"]
+        if event == "devices":
+            assert args[:2] == ["--probe-devices", "--backend"] and len(args) == 3, entry
+            listed[(entry["child"], args[2])] += 1
+        elif event == "report":
+            required = {
+                "--input-csp": "nv12",
+                "--input-res": "320x240",
+                "--fps": "30",
+                "-i": "-",
+                "-o": "NUL" if windows else "/dev/null",
+                "--output-format": "raw",
+            }
+            assert args[0] == "--probe-report" and "--raw" in args, entry
+            assert all(args[args.index(key) + 1] == val for key, val in required.items()), entry
+            codec = args[args.index("-c") + 1]
+            assert codec in CODECS, entry
+            if entry["child"] == CHILDREN["nvidia"]:
+                assert "--backend" not in args, entry
+            elif windows:
+                assert args[args.index("--backend") + 1] != "auto", entry
+            index = int(args[args.index("-d") + 1])
+            identifier = (entry["child"], index)
+            if not sequence or sequence[-1] != identifier:
+                assert identifier not in sequence, entries
+                sequence.append(identifier)
+            payload = entry["input"]
+            assert payload["bytes"] == 320 * 240 * 3 // 2 * 4 and payload["varied"], entry
+            sizes.add(payload["fingerprint"])
+            assert entry["process"] not in processes, entry
+            processes.add(entry["process"])
+    assert len(sizes) <= 1, sizes
+    assert all(count == 1 for count in listed.values()), listed
+    return listed
+
+
+def create_sysfs(sysfs, gpu_rows):
+    listing = sysfs / "bus" / "pci" / "devices"
+    listing.mkdir(parents=True)
+    for vendor, info in gpu_rows:
+        node = listing / info["bdf"]
+        node.mkdir()
+        for field, value in {"class": 0x030000, "vendor": VENDORS[vendor], "device": 0xABC}.items():
+            (node / field).write_text(f"0x{value:x}\n", encoding="ascii")
+
+
+def execute(parent, fake, runtime, name, configured, gpu_rows, windows, render_text=False, inventory_only=False):
+    stage = runtime / name
+    probes = stage / "fake probes"
+    probes.mkdir(parents=True)
+    app = stage / "application"
+    app.mkdir()
+    executable = app / parent.name
+    shutil.copy2(parent, executable)
+    config = {CHILDREN[vendor]: spec for vendor, spec in configured.items()}
+    fixture = probes / "fixture.json"
+    fixture.write_text(json.dumps(config), encoding="utf-8")
+    calls = probes / "calls.jsonl"
+    calls.touch()
+    for child in config:
+        shutil.copy2(fake, probes / (child + (".exe" if windows else "")))
+
+    args = ["--timeout", "3" if windows else "1", "--probe-dir", windows_path(probes) if windows else str(probes)]
+    if not windows:
+        sysfs = stage / "sys"
+        create_sysfs(sysfs, gpu_rows)
+        # 既定のCUDA一覧取得と、差し替え先による一覧取得の両方を観測する。
+        if "nvidia" in configured:
+            shutil.copy2(fake, app / CHILDREN["nvidia"])
+            (app / "fixture.json").symlink_to(fixture)
+            (app / "calls.jsonl").symlink_to(calls)
+        args += ["--sysfs-root", str(sysfs), "--dev-root", str(stage / "dev")]
+    if inventory_only:
+        args.append("--inventory-only")
+    report = json.loads(run(executable, [*args, "--json"]))
+    entries = [json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines()]
+    listed = check_calls(entries, windows)
+    if not windows and any(vendor == "nvidia" for vendor, _ in gpu_rows):
+        order = [entry["event"] for entry in entries]
+        assert order[:2] == ["inventory_start", "inventory_done"], order
+    text = run(executable, args) if render_text else ""
+    return report, listed, entries, text
+
+
+def check_baseline(parent, fake, runtime, gpu_rows, windows):
+    configured = {}
+    for vendor, info in gpu_rows:
+        if vendor == "amd":
+            continue
+        if vendor == "nvidia" and info["index"] == 31:
+            info["actions"] = {"nvenc": dict(zip(CODECS, ("crash", "timeout", "library_missing")))}
+        elif vendor == "nvidia":
+            info["actions"] = {"nvenc": {"hevc": "mismatch", "av1": "unknown"}}
+        elif vendor == "intel":
+            info["actions"] = {"qsv": {"h264": "warning"}}
+            if windows:
+                info["actions"]["qsv"].update({"hevc": "mismatch", "av1": "unknown"})
+        spec = configured.setdefault(vendor, {"targets": [], "auto_backend": "vaapi"})
+        spec["targets"].append(info)
+        if windows and vendor == "intel" and info["luid"]:
+            spec["list_luid_only"] = True
+
+    report, listed, entries, text = execute(
+        parent, fake, runtime, "baseline", configured, gpu_rows, windows, render_text=True
+    )
+    assert report["schema_version"] == 1, report
+    assert len(report["gpus"]) == len(gpu_rows), report
+    by_bdf = {row["identity"]["pci_bdf"]: row for row in report["gpus"]}
+    assert len(by_bdf) == len(gpu_rows), report
+    expected_lists = {(CHILDREN["nvidia"], "nvenc"), (CHILDREN["intel"], "qsv")}
+    if not windows:
+        expected_lists.add((CHILDREN["intel"], "vaapi"))
+    assert set(listed) == expected_lists, (entries, report)
+    tests = 6 if windows else 15
+    assert sum(entry["event"] == "report" for entry in entries) == tests, entries
+
+    for vendor, info in gpu_rows:
+        row = by_bdf[info["bdf"]]
+        assert row["vendor"] == vendor, row
+        result = backend(row)
+        selected = result["backends"][NATIVE[vendor]]
+        if vendor == "amd":
+            assert result["status"] == selected["status"] == "failed", row
+            assert selected["failure"]["reason"] == "probe_missing", row
+        elif vendor == "nvidia" and info["index"] == 31:
+            assert selected["status"] == "failed", row
+            assert selected["codecs"] == dict(zip(CODECS, ("crash", "timeout", "library_missing"))), row
+            assert selected["details"]["h264"]["failure"]["stage"] == "encode", row
+            assert selected["details"]["hevc"]["failure"]["stage"] == "encode", row
+            assert selected["details"]["av1"]["failure"]["module"] == "fixture-driver.dll", row
+        else:
+            if vendor == "nvidia":
+                assert selected["status"] == "available", row
+            else:
+                assert selected["status"] == "partial", row
+                assert selected["details"]["h264"]["warnings"][0]["code"] == 4, row
+            assert selected["codecs"]["h264"] == "encoded", row
+            assert selected["details"]["h264"]["target_verified"] is True, row
+            if vendor == "nvidia" or windows:
+                assert selected["codecs"]["hevc"] == "device_mismatch", row
+                assert selected["codecs"]["av1"] == "unverified", row
+                for codec in ("hevc", "av1"):
+                    assert selected["details"][codec]["target_verified"] is False, row
+        if vendor != "amd":
+            assert selected["encoder_device_index"] == info["index"], row
+
+        if not windows and vendor == "intel":
+            assert result["auto"] == {codec: "vaapi" for codec in CODECS}, row
+            assert result["auto_result"]["status"] == "available", row
+            assert all(status == "encoded" for status in result["auto_result"]["codecs"].values()), row
+    if not windows:
+        names = [row["name"] for row in report["gpus"] if row["vendor"] == "nvidia"]
+        assert len(names) == 2 and names[0] == names[1], report
+    for sample in (
+        "NVEnc", "QSVEnc", "VCEEnc", "H.264", "fixture-driver.dll", "失敗", "対象外",
+        "異常終了", "タイムアウト", "診断子なし", "GPU不一致", "未照合",
+    ):
+        assert sample in text, (sample, text)
+    assert "部分成功" in text, text
+    reasons = ("異常終了", "タイムアウト", "GPU不一致", "未照合", "ライブラリなし")
+    for line in text.splitlines():
+        if any(reason in line for reason in reasons) and any(codec in line for codec in ("H.264", "HEVC", "AV1")):
+            assert line.lstrip().startswith(("H.264 ", "HEVC ", "AV1 ")) and " / " not in line, line
+    print(f"基本ケース成功（GPU {len(report['gpus'])}台、符号化 {tests}回）")
+    print(text, end="")
+
+
+def check_unmatched(parent, fake, runtime, amd, windows):
+    for mode in ("identity_unavailable", "unverified", "device_not_visible"):
+        info = dict(amd)
+        for backend_name in ("amf", "vaapi", "auto"):
+            info["actions"] = {**info["actions"], backend_name: {codec: "unknown" for codec in CODECS}}
+        if mode == "device_not_visible":
+            info.update(bdf="0000:7f:1f.7", luid="0000000000000000" if windows else None)
+        configured = {"amd": {"targets": [info], "auto_backend": "vaapi", "identity_unavailable": mode == "identity_unavailable"}}
+        report, _, entries, text = execute(
+            parent, fake, runtime, mode, configured, [("amd", amd)], windows, render_text=True
+        )
+        row = next(row for row in report["gpus"] if row["vendor"] == "amd")
+        result = backend(row)["backends"]["amf"]
+        assert result["target_verified"] is False, result
+        reports = sum(entry["event"] == "report" for entry in entries)
+        if mode == "unverified":
+            assert reports == (3 if windows else 9), entries
+            assert result["status"] == "unverified", result
+            assert result["codecs"] == {codec: "unverified" for codec in CODECS}, result
+        else:
+            assert reports == 0, entries
+            expected = "unverified" if mode == "identity_unavailable" else "failed"
+            assert result["status"] == expected and result["failure"]["reason"] == mode, result
+        label = {"identity_unavailable": "GPU識別子なし", "unverified": "未照合", "device_not_visible": "GPU検出不可"}[mode]
+        assert label in text, (label, text)
+        print(f"{mode}のケース成功")
+        print(text, end="")
+
+
+def check_auto_indices(parent, fake, runtime, intel):
+    info = dict(intel, indices={"qsv": 33, "vaapi": 64})
+    configured = {"intel": {"targets": [info], "auto_backend": "vaapi"}}
+    report, _, entries, text = execute(
+        parent, fake, runtime, "auto-indices", configured, [("intel", intel)], False, render_text=True
+    )
+    result = backend(report["gpus"][0])
+    assert result["auto_result"]["status"] == "unverified", result
+    assert result["auto_result"]["failure"]["reason"] == "identity_unavailable", result
+    assert {name: details["encoder_device_index"] for name, details in result["backends"].items()} == {
+        "qsv": 33, "vaapi": 64
+    }, result
+    assert sum(entry["event"] == "report" for entry in entries) == 6, entries
+    assert all("auto" not in entry["args"] for entry in entries), entries
+    print("バックエンド間で番号が異なる場合、明示試験のみを実行することを確認")
+    print(text, end="")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--parent", type=Path, required=True)
+    parser.add_argument("--fake", type=Path, required=True)
+    args = parser.parse_args()
+    parent = args.parent.resolve(strict=True)
+    fake = args.fake.resolve(strict=True)
+    windows = parent.suffix.lower() == ".exe"
+    if windows:
+        inventory = json.loads(run(parent, ["--inventory-only", "--json"]))
+        gpu_rows = [
+            (vendor, target(row["identity"]["pci_bdf"], index, row["identity"]["luid"]))
+            for vendor, index in [("nvidia", 31), ("intel", 71), ("amd", 91)]
+            for row in inventory["gpus"] if row["vendor"] == vendor
+        ]
+        assert len(gpu_rows) == 3 and {vendor for vendor, _ in gpu_rows} == set(VENDORS), inventory
+    else:
+        gpu_rows = [
+            ("nvidia", target("0000:01:00.0", 31)),
+            ("nvidia", target("0000:02:00.0", 93)),
+            ("intel", target("0000:04:00.0", 71)),
+            ("amd", target("0000:0f:00.0", 91)),
+        ]
+    amd = next(info for vendor, info in gpu_rows if vendor == "amd")
+    work_dir = parent.parent if windows else None
+    with tempfile.TemporaryDirectory(prefix="probe fixtures ", dir=work_dir) as staging:
+        runtime = Path(staging)
+        check_baseline(parent, fake, runtime, gpu_rows, windows)
+        check_unmatched(parent, fake, runtime, amd, windows)
+        if not windows:
+            intel = next(info for vendor, info in gpu_rows if vendor == "intel")
+            check_auto_indices(parent, fake, runtime, intel)
+        configurations = {}
+        for vendor, info in gpu_rows:
+            configurations.setdefault(vendor, {"targets": [], "auto_backend": "vaapi"})["targets"].append(info)
+        report, _, entries, _ = execute(
+            parent, fake, runtime, "inventory-only", configurations, gpu_rows, windows, inventory_only=True
+        )
+        assert all(entry["event"].startswith("inventory_") for entry in entries), entries
+        assert all(backend(row)["status"] == "not_tested" for row in report["gpus"]), report
+        print("一覧専用モードで符号化試験が開始されないことを確認")
+
+
+if __name__ == "__main__":
+    main()

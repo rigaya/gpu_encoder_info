@@ -1,7 +1,7 @@
 project('gpu-encoder-info', 'cpp', version: '0.1.0', default_options: ['cpp_std=c++17', 'warning_level=2'])
 
 cpp = meson.get_compiler('cpp')
-sources = ['main.cpp', 'probe_process.cpp']
+sources = ['main.cpp', 'probe_process.cpp', 'encoder_test.cpp']
 deps = [dependency('threads')]
 args = []
 if host_machine.system() == 'windows'
