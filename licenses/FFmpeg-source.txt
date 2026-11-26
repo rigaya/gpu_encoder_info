@@ -1,0 +1,3 @@
+Linux配布物に静的リンクしているFFmpegのソースコードは、以下から入手できます。
+
+https://github.com/rigaya/ffmpeg_dlls_for_hwenc/releases

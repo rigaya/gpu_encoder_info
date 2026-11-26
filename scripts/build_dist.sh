@@ -3,26 +3,26 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-WORKSPACE_DIR="$(cd "${PROJECT_DIR}/.." && pwd)"
 platform=""
 nvenc=""
 qsvenc=""
 vceenc=""
-ffmpeg_source="${FFMPEG_PROBE_SOURCE:-${WORKSPACE_DIR}/build_ffmpeg/build_dll/x64/ffmpeg}"
+ffmpeg_nvenc_prefix="${FFMPEG_PROBE_NVENC_PREFIX:-}"
+ffmpeg_vaapi_prefix="${FFMPEG_PROBE_VAAPI_PREFIX:-}"
 build_root="${PROJECT_DIR}/.build"
-ffmpeg_build_root="${FFMPEG_PROBE_BUILD_ROOT:-}"
 meson="${MESON:-meson}"
 jobs=""
 
 usage() {
     cat <<'USAGE'
 使い方: build_dist.sh --platform=linux|windows --nvenc=PATH --qsvenc=PATH --vceenc=PATH
-                      [--ffmpeg-source=PATH] [--build-root=PATH] [--ffmpeg-build-root=PATH]
-                      [--meson=PATH] [--jobs=N]
+                      [--ffmpeg-nvenc-prefix=PATH] [--ffmpeg-vaapi-prefix=PATH]
+                      [--build-root=PATH] [--meson=PATH] [--jobs=N]
 
 子のソースとサブモジュールを用意してください。親と子の計4実行ファイルをdist/<platform>-x64へ配置します。
 Linuxのビルドにはx86_64、Meson、Ninja、CMake、CUDA Toolkit、OpenCL/VA-API/DRMの開発用ファイルが必要です。
-FFmpegのソースはFFMPEG_PROBE_SOURCEでも指定できます。Linuxの中間生成物の既定の保存先は.buildです。
+Linuxではbuild_scriptsのprobe_nvencとprobe_vaapiでインストールしたFFmpegを指定してください。
+FFMPEG_PROBE_NVENC_PREFIXとFFMPEG_PROBE_VAAPI_PREFIXでも指定できます。中間生成物の既定の保存先は.buildです。
 WindowsはWSL上で実行し、Windows側のVisual Studio 2022と各子のビルド依存物を使用します。
 Visual Studioの既定のCommunity版以外では、VCVARS64にvcvars64.batのWindowsパスを指定してください。
 USAGE
@@ -39,9 +39,9 @@ for arg in "$@"; do
         --nvenc=*) nvenc="${arg#*=}" ;;
         --qsvenc=*) qsvenc="${arg#*=}" ;;
         --vceenc=*) vceenc="${arg#*=}" ;;
-        --ffmpeg-source=*) ffmpeg_source="${arg#*=}" ;;
+        --ffmpeg-nvenc-prefix=*) ffmpeg_nvenc_prefix="${arg#*=}" ;;
+        --ffmpeg-vaapi-prefix=*) ffmpeg_vaapi_prefix="${arg#*=}" ;;
         --build-root=*) build_root="${arg#*=}" ;;
-        --ffmpeg-build-root=*) ffmpeg_build_root="${arg#*=}" ;;
         --meson=*) meson="${arg#*=}" ;;
         --jobs=*) jobs="${arg#*=}" ;;
         --help|-h) usage; exit 0 ;;
@@ -60,7 +60,6 @@ for name in nvenc qsvenc vceenc; do
 done
 [[ -n "$build_root" ]] || fail "--build-rootには空でないパスを指定してください"
 build_root="$(realpath -m -- "$build_root")"
-ffmpeg_build_root="$(realpath -m -- "${ffmpeg_build_root:-${build_root}/ffmpeg}")"
 jobs="${jobs:-$(nproc)}"
 [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || fail "--jobsには正の整数を指定してください"
 
@@ -74,8 +73,19 @@ license_src=(
 )
 license_names=(gpu_encoder_info.txt NVEnc.txt QSVEnc.txt oneVPL.txt VCEEnc.txt nlohmann-json.txt)
 if [[ "$platform" == linux ]]; then
-    license_src+=("${ffmpeg_source}/COPYING.LGPLv3" "${ffmpeg_source}/COPYING.GPLv3")
-    license_names+=(FFmpeg-LGPLv3.txt FFmpeg-GPLv3.txt)
+    for variant in nvenc vaapi; do
+        prefix_var="ffmpeg_${variant}_prefix"
+        [[ -n "${!prefix_var}" && -d "${!prefix_var}" ]] ||
+            fail "--ffmpeg-${variant}-prefixに診断用FFmpegのインストール先を指定してください"
+        printf -v "$prefix_var" '%s' "$(realpath -- "${!prefix_var}")"
+        for component in libavutil libavcodec libavformat libavfilter libavdevice libswresample; do
+            [[ -f "${!prefix_var}/lib/${component}.a" && -f "${!prefix_var}/lib/pkgconfig/${component}.pc" ]] ||
+                fail "診断用FFmpegの静的ライブラリまたはpkg-config定義が見つかりません (${!prefix_var}, ${component})"
+        done
+    done
+    ffmpeg_licenses="${ffmpeg_nvenc_prefix}/share/licenses/ffmpeg"
+    license_src+=("${ffmpeg_licenses}/COPYING.LGPLv3" "${ffmpeg_licenses}/COPYING.GPLv3" "${PROJECT_DIR}/licenses/FFmpeg-source.txt")
+    license_names+=(FFmpeg-LGPLv3.txt FFmpeg-GPLv3.txt FFmpeg-source.txt)
 fi
 for path in "${license_src[@]}"; do
     [[ -f "$path" ]] || fail "ライセンス文書が見つかりません: $path"
@@ -106,10 +116,8 @@ build_linux() {
         export PATH="${cuda}/bin:${PATH}"
     fi
 
-    bash "${SCRIPT_DIR}/build_ffmpeg_probe.sh" --if-missing --source="$ffmpeg_source" \
-        --build-root="$ffmpeg_build_root" --jobs="$jobs"
-    local nvenc_pc="${ffmpeg_build_root}/nvenc/build/lib/pkgconfig"
-    local vaapi_pc="${ffmpeg_build_root}/vaapi/build/lib/pkgconfig"
+    local nvenc_pc="${ffmpeg_nvenc_prefix}/lib/pkgconfig"
+    local vaapi_pc="${ffmpeg_vaapi_prefix}/lib/pkgconfig"
     build_meson "$PROJECT_DIR" "${build_root}/build_gpu_encoder_info" gpu_encoder_info
     build_meson "$nvenc" "${build_root}/build_nvenc_probe" nvencc-probe \
         -Dnvenc_probe=true -Dnvenc_dev_ptx=false -Dnvenc_cuda_cc= \
