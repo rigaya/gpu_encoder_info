@@ -1,5 +1,6 @@
 ﻿#include "encoder_test.h"
 #include "inventory.h"
+#include "build_version.h"
 #include "probe_process.h"
 
 #include <charconv>
@@ -21,6 +22,7 @@ struct Options {
     bool json_output = false;
     bool inventory_only = false;
     bool help = false;
+    bool version = false;
     fs::path probe_dir;
     std::chrono::milliseconds timeout = std::chrono::seconds(30);
 #ifndef _WIN32
@@ -36,6 +38,8 @@ bool parse(const std::vector<std::string>& args, Options& options) {
             options.json_output = true;
         } else if (arg == "--inventory-only") {
             options.inventory_only = true;
+        } else if (arg == "--version") {
+            options.version = true;
         } else if (arg == "--help" || arg == "-h") {
             options.help = true;
         } else if (arg == "--probe-dir" && i + 1 < args.size() && !args[i + 1].empty()) {
@@ -245,7 +249,12 @@ int run(const std::vector<std::string>& args) {
     Options options;
     if (!parse(args, options)) return 2;
     if (options.help) {
-        std::cout << "Usage: gpu_encoder_info [--inventory-only] [--json] [--timeout SECONDS]\n";
+        std::cout << "Usage: gpu_encoder_info [--inventory-only] [--json] [--timeout SECONDS] [--version]\n";
+        return 0;
+    }
+
+    if (options.version) {
+        std::cout << "gpu_encoder_info " GPU_ENCODER_INFO_VERSION " (" GPU_ENCODER_INFO_GIT_SHA ")\n";
         return 0;
     }
 

@@ -1,5 +1,18 @@
 project('gpu_encoder_info', 'cpp', version: '0.1.0', default_options: ['cpp_std=c++17', 'warning_level=2'])
 
+git = find_program('git', required: false)
+git_sha = 'unknown'
+if git.found()
+  revision = run_command(git, '-C', meson.project_source_root(), 'rev-parse', '--short=12', 'HEAD', check: false)
+  if revision.returncode() == 0
+    git_sha = revision.stdout().strip()
+  endif
+endif
+version_config = configuration_data()
+version_config.set_quoted('GPU_ENCODER_INFO_VERSION', meson.project_version())
+version_config.set_quoted('GPU_ENCODER_INFO_GIT_SHA', git_sha)
+configure_file(output: 'build_version.h', configuration: version_config)
+
 cpp = meson.get_compiler('cpp')
 sources = ['main.cpp', 'probe_process.cpp', 'encoder_test.cpp']
 deps = [dependency('threads')]

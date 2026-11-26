@@ -63,15 +63,6 @@ build_root="$(realpath -m -- "$build_root")"
 jobs="${jobs:-$(nproc)}"
 [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || fail "--jobsには正の整数を指定してください"
 
-license_src=(
-    "${PROJECT_DIR}/gpu_encoder_info_license.txt"
-    "${nvenc}/NVEnc_license.txt"
-    "${qsvenc}/license.txt"
-    "${qsvenc}/libvpl/LICENSE"
-    "${vceenc}/VCEEnc_license.txt"
-    "${PROJECT_DIR}/licenses/nlohmann-json.txt"
-)
-license_names=(gpu_encoder_info.txt NVEnc.txt QSVEnc.txt oneVPL.txt VCEEnc.txt nlohmann-json.txt)
 if [[ "$platform" == linux ]]; then
     for variant in nvenc vaapi; do
         prefix_var="ffmpeg_${variant}_prefix"
@@ -83,13 +74,7 @@ if [[ "$platform" == linux ]]; then
                 fail "診断用FFmpegの静的ライブラリまたはpkg-config定義が見つかりません (${!prefix_var}, ${component})"
         done
     done
-    ffmpeg_licenses="${ffmpeg_nvenc_prefix}/share/licenses/ffmpeg"
-    license_src+=("${ffmpeg_licenses}/COPYING.LGPLv3" "${ffmpeg_licenses}/COPYING.GPLv3" "${PROJECT_DIR}/licenses/FFmpeg-source.txt")
-    license_names+=(FFmpeg-LGPLv3.txt FFmpeg-GPLv3.txt FFmpeg-source.txt)
 fi
-for path in "${license_src[@]}"; do
-    [[ -f "$path" ]] || fail "ライセンス文書が見つかりません: $path"
-done
 
 build_meson() {
     local source="$1" build="$2" target="$3"
@@ -116,8 +101,9 @@ build_linux() {
         export PATH="${cuda}/bin:${PATH}"
     fi
 
-    local nvenc_pc="${ffmpeg_nvenc_prefix}/lib/pkgconfig"
-    local vaapi_pc="${ffmpeg_vaapi_prefix}/lib/pkgconfig"
+    # Mesonへ明示的に渡すパスにも、イメージのlibvaなどの検索先を残す。
+    local nvenc_pc="${ffmpeg_nvenc_prefix}/lib/pkgconfig${PKG_CONFIG_PATH:+:${PKG_CONFIG_PATH}}"
+    local vaapi_pc="${ffmpeg_vaapi_prefix}/lib/pkgconfig${PKG_CONFIG_PATH:+:${PKG_CONFIG_PATH}}"
     build_meson "$PROJECT_DIR" "${build_root}/build_gpu_encoder_info" gpu_encoder_info
     build_meson "$nvenc" "${build_root}/build_nvenc_probe" nvencc-probe \
         -Dnvenc_probe=true -Dnvenc_dev_ptx=false -Dnvenc_cuda_cc= \
@@ -162,31 +148,10 @@ build_windows() (
 
 if [[ "$platform" == linux ]]; then
     build_linux
-    binaries=(
-        "${build_root}/build_gpu_encoder_info/gpu_encoder_info"
-        "${build_root}/build_nvenc_probe/nvencc-probe"
-        "${build_root}/build_qsvenc_probe/qsvencc-probe"
-        "${build_root}/build_vceenc_probe/vceencc-probe"
-    )
 else
     [[ "${VCVARS64:-}" != *[\"$'\r\n']* ]] || fail "VCVARS64のパスに使用できない文字があります"
     build_windows
-    binaries=(
-        "${PROJECT_DIR}/_build/x64/Release/gpu_encoder_info.exe"
-        "${nvenc}/_build/x64/RelProbe/nvencc-probe.exe"
-        "${qsvenc}/_build/x64/ReleaseProbe/qsvencc-probe.exe"
-        "${vceenc}/_build/x64/RelProbe/vceencc-probe.exe"
-    )
 fi
 
-for path in "${binaries[@]}"; do
-    [[ -f "$path" ]] || fail "実行ファイルが見つかりません: $path"
-done
-
-dist="${PROJECT_DIR}/dist/${platform}-x64"
-mkdir -p "${dist}/licenses"
-install -m 755 -- "${binaries[@]}" "$dist"
-for i in "${!license_src[@]}"; do
-    install -m 644 -- "${license_src[i]}" "${dist}/licenses/${license_names[i]}"
-done
-echo "配布ファイルを配置しました: $dist"
+bash "${SCRIPT_DIR}/stage_dist.sh" --platform="$platform" --nvenc="$nvenc" --qsvenc="$qsvenc" --vceenc="$vceenc" \
+    --build-root="$build_root" --ffmpeg-nvenc-prefix="$ffmpeg_nvenc_prefix"

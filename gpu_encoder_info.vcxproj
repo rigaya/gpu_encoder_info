@@ -29,6 +29,7 @@
   <ItemDefinitionGroup>
     <ClCompile>
       <LanguageStandard>stdcpp17</LanguageStandard>
+      <AdditionalIncludeDirectories>$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <AdditionalOptions>/utf-8 /Zc:__cplusplus %(AdditionalOptions)</AdditionalOptions>
       <PreprocessorDefinitions>NOMINMAX;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ExceptionHandling>Sync</ExceptionHandling>
@@ -56,4 +57,19 @@
     <ClInclude Include="json\json.hpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Target Name="GenerateBuildVersion" BeforeTargets="ClCompile">
+    <PropertyGroup>
+      <ProjectVersion>$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('$(ProjectDir)meson.build')), "version:[ ]*'([0-9]+\.[0-9]+\.[0-9]+)'").Groups[1].Value)</ProjectVersion>
+      <GitSha>unknown</GitSha>
+    </PropertyGroup>
+    <Error Condition="'$(ProjectVersion)' == ''" Text="meson.buildのバージョンを読み取れませんでした。" />
+    <Exec Command="git rev-parse --short=12 HEAD 2&gt;NUL" WorkingDirectory="$(ProjectDir)" ConsoleToMSBuild="true" IgnoreExitCode="true" StandardOutputImportance="Low">
+      <Output TaskParameter="ConsoleOutput" PropertyName="BuildGitSha" />
+    </Exec>
+    <PropertyGroup Condition="'$(BuildGitSha)' != ''">
+      <GitSha>$(BuildGitSha)</GitSha>
+    </PropertyGroup>
+    <MakeDir Directories="$(IntDir)" />
+    <WriteLinesToFile File="$(IntDir)build_version.h" Lines="#define GPU_ENCODER_INFO_VERSION &quot;$(ProjectVersion)&quot;;#define GPU_ENCODER_INFO_GIT_SHA &quot;$(GitSha)&quot;" Overwrite="true" WriteOnlyWhenDifferent="true" />
+  </Target>
 </Project>

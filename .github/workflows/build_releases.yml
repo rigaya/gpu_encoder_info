@@ -1,0 +1,343 @@
+name: Build and draft releases
+
+on:
+  push:
+    tags:
+      - '[0-9]*'
+  workflow_dispatch:
+    inputs:
+      nvenc_ref:
+        description: NVEncのGit ref（空欄ならchildren.env）
+        type: string
+      qsvenc_ref:
+        description: QSVEncのGit ref（空欄ならchildren.env）
+        type: string
+      vceenc_ref:
+        description: VCEEncのGit ref（空欄ならchildren.env）
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gpu_encoder_info-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release_sha: ${{ steps.version.outputs.release_sha }}
+      nvenc_ref: ${{ steps.children.outputs.nvenc_ref }}
+      nvenc_sha: ${{ steps.children.outputs.nvenc_sha }}
+      qsvenc_ref: ${{ steps.children.outputs.qsvenc_ref }}
+      qsvenc_sha: ${{ steps.children.outputs.qsvenc_sha }}
+      vceenc_ref: ${{ steps.children.outputs.vceenc_ref }}
+      vceenc_sha: ${{ steps.children.outputs.vceenc_sha }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check release tag and version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -nE "s/^project\(.*version: *'([0-9]+\.[0-9]+\.[0-9]+)'.*/\1/p" meson.build)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'meson.buildの版が不正です。' >&2; exit 1; }
+          release_sha=$(git rev-parse HEAD)
+          [[ "$release_sha" == "$(git rev-parse "$GITHUB_SHA^{commit}")" ]]
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" == "$version" && "$(git rev-parse "refs/tags/$version^{commit}")" == "$release_sha" ]] ||
+              { echo 'タグの版またはコミットが一致しません。' >&2; exit 1; }
+          elif git show-ref --verify --quiet "refs/tags/$version"; then
+            echo "タグ$versionは既に存在します。" >&2
+            exit 1
+          fi
+          printf 'version=%s\nrelease_sha=%s\n' "$version" "$release_sha" >> "$GITHUB_OUTPUT"
+      - name: Check existing release
+        uses: actions/github-script@v8
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.version }}
+        with:
+          script: |
+            try {
+              await github.rest.repos.getReleaseByTag({
+                ...context.repo, tag: process.env.RELEASE_TAG
+              });
+              core.setFailed('この版のリリースは既に存在します。');
+            } catch (error) {
+              if (error.status !== 404) throw error;
+            }
+      - name: Resolve the three child refs
+        id: children
+        uses: actions/github-script@v8
+        env:
+          NVENC_OVERRIDE: ${{ inputs.nvenc_ref }}
+          QSVENC_OVERRIDE: ${{ inputs.qsvenc_ref }}
+          VCEENC_OVERRIDE: ${{ inputs.vceenc_ref }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const defaults = Object.fromEntries(
+              fs.readFileSync('children.env', 'utf8').split(/\r?\n/)
+                .filter(line => /^(NVENC|QSVENC|VCEENC)_REF=/.test(line))
+                .map(line => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1).trim()])
+            );
+            for (const repo of ['NVEnc', 'QSVEnc', 'VCEEnc']) {
+              const envKey = repo.toUpperCase();
+              const name = repo.toLowerCase();
+              const ref = process.env[envKey + '_OVERRIDE'] || defaults[envKey + '_REF'];
+              if (!ref || !/^[A-Za-z0-9][A-Za-z0-9._/+-]*$/.test(ref)) {
+                throw new Error(repo + 'のGit refが不正です。');
+              }
+              const { data } = await github.rest.repos.getCommit({ owner: 'rigaya', repo, ref });
+              core.setOutput(name + '_ref', ref);
+              core.setOutput(name + '_sha', data.sha);
+            }
+
+  linux:
+    runs-on: ubuntu-latest
+    needs: prepare
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.release_sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: rigaya/NVEnc
+          ref: ${{ needs.prepare.outputs.nvenc_sha }}
+          path: NVEnc
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: rigaya/QSVEnc
+          ref: ${{ needs.prepare.outputs.qsvenc_sha }}
+          path: QSVEnc
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: rigaya/VCEEnc
+          ref: ${{ needs.prepare.outputs.vceenc_sha }}
+          path: VCEEnc
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Build and test in Ubuntu 20.04
+        shell: bash
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/gpu_encoder_info-build:ubuntu2004_cuda11
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -v "$GITHUB_WORKSPACE:/work" -w /work "$IMAGE" bash scripts/build_linux_ci.sh
+      - name: Archive Linux distribution
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.release_sha }}
+        run: |
+          [[ "$(dist/linux-x64/gpu_encoder_info --version)" == "gpu_encoder_info $VERSION (${RELEASE_SHA:0:12})" ]]
+          tar -C dist/linux-x64 -cJf "gpu_encoder_info_${VERSION}_linux-x64.tar.xz" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64
+          path: gpu_encoder_info_${{ needs.prepare.outputs.version }}_linux-x64.tar.xz
+          if-no-files-found: error
+          compression-level: 0
+
+  windows:
+    needs: prepare
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.release_sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: rigaya/NVEnc
+          ref: ${{ needs.prepare.outputs.nvenc_sha }}
+          path: NVEnc
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: rigaya/QSVEnc
+          ref: ${{ needs.prepare.outputs.qsvenc_sha }}
+          path: QSVEnc
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: rigaya/VCEEnc
+          ref: ${{ needs.prepare.outputs.vceenc_sha }}
+          path: VCEEnc
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: microsoft/setup-msbuild@v3
+        with:
+          msbuild-architecture: x64
+      - name: Get FFmpeg and OpenCL headers
+        shell: pwsh
+        run: |
+          $base = 'https://github.com/rigaya/ffmpeg_dlls_for_hwenc/releases/download'
+          $ffmpeg = Join-Path $env:RUNNER_TEMP 'ffmpeg_lgpl.7z'
+          $headers = Join-Path $env:RUNNER_TEMP 'hwenc_headers.7z'
+          curl.exe -fsSL --retry 3 -o $ffmpeg "$base/20260812/ffmpeg_dlls_for_hwenc_20260812.7z"
+          if ($LASTEXITCODE -ne 0) { throw 'FFmpegの取得に失敗しました' }
+          curl.exe -fsSL --retry 3 -o $headers "$base/20250830/hwenc_headers_20260411.7z"
+          if ($LASTEXITCODE -ne 0) { throw 'hwenc_headersの取得に失敗しました' }
+          foreach ($encoder in @('NVEnc', 'QSVEnc', 'VCEEnc')) {
+            7z x -y "-o$encoder\ffmpeg_lgpl" $ffmpeg 'include\*' 'lib\x64\*.lib'
+            if ($LASTEXITCODE -ne 0) { throw "$encoder 向けFFmpegの展開に失敗しました" }
+          }
+          7z x -y "-o$env:RUNNER_TEMP" $headers 'openclheaders\*'
+          if ($LASTEXITCODE -ne 0) { throw 'OpenCLヘッダーの展開に失敗しました' }
+          Add-Content -Path $env:GITHUB_ENV -Value "OPENCL_HEADERS=$env:RUNNER_TEMP\openclheaders"
+      - name: Setup CUDA 11.8
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'cuda_installer.exe'
+          $url = 'https://developer.download.nvidia.com/compute/cuda/11.8.0/network_installers/cuda_11.8.0_windows_network.exe'
+          curl.exe -fsSL --retry 3 -o $installer $url
+          if ($LASTEXITCODE -ne 0) { throw 'CUDAの取得に失敗しました' }
+          $components = @('-s', 'nvcc_11.8', 'cudart_11.8',
+                          'npp_11.8', 'npp_dev_11.8', 'nvml_dev_11.8', 'nvrtc_11.8',
+                          'nvrtc_dev_11.8', 'visual_studio_integration_11.8')
+          $install = Start-Process -FilePath $installer -ArgumentList $components -Wait -PassThru
+          $cuda = Join-Path $env:ProgramFiles 'NVIDIA GPU Computing Toolkit\CUDA\v11.8'
+          if (($install.ExitCode -notin @(0, 3010)) -or !(Test-Path "$cuda\bin\nvcc.exe")) {
+            throw "CUDAのインストールに失敗しました (終了コード $($install.ExitCode))"
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "CUDA_PATH=$cuda", "CUDA_PATH_V11_8=$cuda"
+      - name: Build the parent and probes
+        shell: cmd
+        run: |
+          chcp 932
+          msbuild gpu_encoder_info.sln /t:Build /p:Configuration=Release /p:Platform=x64 /m /nr:false || exit /b 1
+          msbuild NVEnc\NVEnc.sln /t:Build /p:Configuration=RelProbe /p:Platform=x64 /m /nr:false || exit /b 1
+          msbuild QSVEnc\QSVEnc.sln /t:Build /p:Configuration=ReleaseProbe /p:Platform=x64 /m /nr:false || exit /b 1
+          msbuild VCEEnc\VCEEnc.sln /t:Build /p:Configuration=RelProbe /p:Platform=x64 /m /nr:false || exit /b 1
+      - name: Stage and check the distribution
+        shell: bash
+        run: |
+          bash scripts/stage_dist.sh --platform=windows --nvenc=NVEnc --qsvenc=QSVEnc --vceenc=VCEEnc
+          python scripts/check_dependencies.py dist/windows-x64
+          python scripts/smoke_test.py dist/windows-x64
+      - name: Check the diagnostic when the NVIDIA driver is missing
+        shell: pwsh
+        run: |
+          if (Test-Path "$env:SystemRoot\System32\nvcuda.dll") { exit 0 }
+          $rows = & .\dist\windows-x64\nvencc-probe.exe --probe-inventory
+          $probeExitCode = $LASTEXITCODE
+          $result = $rows | Select-Object -Last 1 | ConvertFrom-Json
+          if ($probeExitCode -ne 1 -or $result.type -ne 'inventory' -or
+              $result.failure.reason -ne 'library_load_failed' -or $result.failure.code -ne 126 -or
+              $result.failure.module -ne 'nvcuda.dll') {
+            throw 'NVEncのnvcuda.dll欠落診断が想定と異なります'
+          }
+          $rows
+          exit 0
+      - name: Create archive
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.release_sha }}
+        run: |
+          $version = & .\dist\windows-x64\gpu_encoder_info.exe --version
+          if ($LASTEXITCODE -ne 0 -or $version -ne "gpu_encoder_info $env:VERSION ($($env:RELEASE_SHA.Substring(0, 12)))") {
+            throw 'Windows配布物のバージョンまたはSHAが一致しません'
+          }
+          $archive = Join-Path $PWD "gpu_encoder_info_$($env:VERSION)_windows-x64.zip"
+          Push-Location dist/windows-x64
+          7z a -tzip $archive .
+          if ($LASTEXITCODE -ne 0) { throw 'Windows配布物の圧縮に失敗しました' }
+          Pop-Location
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: gpu_encoder_info_${{ needs.prepare.outputs.version }}_windows-x64.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    runs-on: ubuntu-latest
+    needs: [prepare, linux, windows]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+      - name: Recheck draft and tag availability
+        uses: actions/github-script@v8
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.version }}
+        with:
+          script: |
+            const tag = process.env.RELEASE_TAG;
+            const releases = await github.paginate(github.rest.repos.listReleases, {
+              ...context.repo, per_page: 100
+            });
+            if (releases.some(release => release.tag_name === tag)) {
+              throw new Error('この版のリリースは既に存在します。');
+            }
+            if (context.eventName === 'workflow_dispatch') {
+              try {
+                await github.rest.git.getRef({ ...context.repo, ref: 'tags/' + tag });
+                throw new Error('ビルド中に同名のタグが作られました。');
+              } catch (error) {
+                if (error.status !== 404) throw error;
+              }
+            }
+      - name: Create draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.version }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.release_sha }}
+          NVENC_REF: ${{ needs.prepare.outputs.nvenc_ref }}
+          NVENC_SHA: ${{ needs.prepare.outputs.nvenc_sha }}
+          QSVENC_REF: ${{ needs.prepare.outputs.qsvenc_ref }}
+          QSVENC_SHA: ${{ needs.prepare.outputs.qsvenc_sha }}
+          VCEENC_REF: ${{ needs.prepare.outputs.vceenc_ref }}
+          VCEENC_SHA: ${{ needs.prepare.outputs.vceenc_sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            # ビルド中にタグの指す先が変わっていないことを公開の直前にも確認する。
+            actual_sha=$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)
+            [[ "$actual_sha" == "$RELEASE_SHA" ]]
+            tag_args=(--verify-tag)
+          else
+            tag_args=(--target "$RELEASE_SHA")
+          fi
+          printf '## 子プローブ\n\n- NVEnc %s (%s)\n- QSVEnc %s (%s)\n- VCEEnc %s (%s)\n' \
+            "$NVENC_REF" "$NVENC_SHA" "$QSVENC_REF" "$QSVENC_SHA" "$VCEENC_REF" "$VCEENC_SHA" > release-notes.md
+          gh release create "$TAG" --draft --title "gpu_encoder_info $TAG" --notes-file release-notes.md "${tag_args[@]}" \
+            "release/gpu_encoder_info_${TAG}_linux-x64.tar.xz" "release/gpu_encoder_info_${TAG}_windows-x64.zip"

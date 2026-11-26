@@ -1,0 +1,103 @@
+# syntax=docker/dockerfile:1
+FROM scratch AS local_build_scripts
+
+FROM ubuntu:20.04
+
+ARG DEBIAN_FRONTEND=noninteractive
+
+ENV CUDA_PATH=/usr/local/cuda \
+    LIBVA_BUILD_PREFIX=/opt/libva-build \
+    FFMPEG_PROBE_NVENC_PREFIX=/opt/ffmpeg-build/probe_nvenc/x64/build \
+    FFMPEG_PROBE_VAAPI_PREFIX=/opt/ffmpeg-build/probe_vaapi/x64/build
+ENV PATH=${CUDA_PATH}/bin:${PATH} \
+    PKG_CONFIG_PATH=${LIBVA_BUILD_PREFIX}/lib/pkgconfig \
+    LD_LIBRARY_PATH=${LIBVA_BUILD_PREFIX}/lib
+
+# CUDAコンパイラーとリンク用スタブだけを使い、実ドライバーは入れない。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates cmake curl git libdrm-dev libvulkan-dev \
+        patch pkg-config python3 python3-pip xxd xz-utils \
+    && curl -fsSL https://archive.ubuntu.com/ubuntu/pool/universe/n/nasm/nasm_2.15.05-1_amd64.deb -o /tmp/nasm.deb \
+    && dpkg -i /tmp/nasm.deb \
+    && curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb \
+    && dpkg -i /tmp/cuda-keyring.deb \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        cuda-compiler-11-8 cuda-cudart-dev-11-8 cuda-driver-dev-11-8 \
+        cuda-nvrtc-dev-11-8 cuda-nvml-dev-11-8 libcurand-dev-11-8 libnpp-dev-11-8 \
+    && (test -e "${CUDA_PATH}" || ln -s /usr/local/cuda-11.8 "${CUDA_PATH}") \
+    && python3 -m pip install --no-cache-dir meson==1.4.1 ninja==1.11.1.4 \
+    && rm -f /tmp/nasm.deb /tmp/cuda-keyring.deb \
+    && apt-get clean \
+    && find /var/lib/apt/lists -mindepth 1 -depth -delete
+
+# 新しいlibvaをヘッダーとリンク情報のために使い、配布先ではシステムのlibvaを使う。
+ARG LIBVA_VERSION=2.24.1
+RUN git clone --depth 1 --branch "${LIBVA_VERSION}" https://github.com/intel/libva.git /tmp/libva-src \
+    && meson setup /tmp/libva-src/build /tmp/libva-src --prefix="${LIBVA_BUILD_PREFIX}" \
+        --libdir=lib -Dwith_x11=no -Dwith_glx=no -Dwith_wayland=no -Dwith_win32=no \
+    && meson compile -C /tmp/libva-src/build \
+    && meson install -C /tmp/libva-src/build \
+    && test -f "${LIBVA_BUILD_PREFIX}/lib/pkgconfig/libva-drm.pc" \
+    && find /tmp/libva-src -depth -delete
+
+# OpenCLのPCIバス情報を照会するために必要なKhronosのヘッダーを使う。
+ARG OPENCL_HEADERS_VERSION=v2026.05.29
+RUN git clone --depth 1 --branch "${OPENCL_HEADERS_VERSION}" \
+        https://github.com/KhronosGroup/OpenCL-Headers.git /tmp/opencl-headers \
+    && cp -r /tmp/opencl-headers/CL /usr/local/include/ \
+    && grep -q CL_DEVICE_PCI_BUS_INFO_KHR /usr/local/include/CL/cl_ext.h \
+    && find /tmp/opencl-headers -depth -delete
+
+# 診断子のVulkan 1.3宣言と、親のXe/i915 VRAM照会に必要なUAPIヘッダーを補う。
+ARG VULKAN_HEADERS_VERSION=v1.4.321
+ARG LIBDRM_HEADERS_VERSION=2.4.124
+RUN git clone --depth 1 --branch "${VULKAN_HEADERS_VERSION}" \
+        https://github.com/KhronosGroup/Vulkan-Headers.git /tmp/vulkan-headers \
+    && cp -r /tmp/vulkan-headers/include/vulkan /tmp/vulkan-headers/include/vk_video /usr/local/include/ \
+    && find /tmp/vulkan-headers -depth -delete \
+    && curl -fsSL "https://dri.freedesktop.org/libdrm/libdrm-${LIBDRM_HEADERS_VERSION}.tar.xz" -o /tmp/libdrm.tar.xz \
+    && mkdir -p /usr/local/include/drm \
+    && tar -xJf /tmp/libdrm.tar.xz --strip-components=3 -C /usr/local/include/drm \
+        "libdrm-${LIBDRM_HEADERS_VERSION}/include/drm/drm.h" \
+        "libdrm-${LIBDRM_HEADERS_VERSION}/include/drm/drm_mode.h" \
+        "libdrm-${LIBDRM_HEADERS_VERSION}/include/drm/amdgpu_drm.h" \
+        "libdrm-${LIBDRM_HEADERS_VERSION}/include/drm/i915_drm.h" \
+    && curl -fsSL https://raw.githubusercontent.com/torvalds/linux/v6.12/include/uapi/drm/xe_drm.h \
+        -o /usr/local/include/drm/xe_drm.h \
+    && rm -f /tmp/libdrm.tar.xz
+
+# 公開前の版もローカルで検証できるよう、任意のビルドコンテキストからGitバンドルを読み込む。
+ARG BUILD_SCRIPTS_REPO=https://github.com/rigaya/build_scripts.git
+ARG BUILD_SCRIPTS_REF=refs/heads/master
+ARG BUILD_SCRIPTS_REV
+RUN --mount=type=bind,from=local_build_scripts,target=/opt/local-build-scripts \
+    set -eu; \
+    if [ -f /opt/local-build-scripts/build_scripts.bundle ]; then \
+        git clone /opt/local-build-scripts/build_scripts.bundle /tmp/build_scripts; \
+        git -C /tmp/build_scripts checkout --detach "${BUILD_SCRIPTS_REV:-HEAD}"; \
+    else \
+        git init -q /tmp/build_scripts; \
+        git -C /tmp/build_scripts fetch --depth 1 "${BUILD_SCRIPTS_REPO}" "${BUILD_SCRIPTS_REV:-${BUILD_SCRIPTS_REF}}"; \
+        git -C /tmp/build_scripts checkout --detach FETCH_HEAD; \
+    fi; \
+    mkdir -p /opt/ffmpeg-build; \
+    cd /opt/ffmpeg-build; \
+    bash /tmp/build_scripts/ffmpeg_dll/build_ffmpeg_dll.sh -t probe_nvenc --skip-src-archive; \
+    bash /tmp/build_scripts/ffmpeg_dll/build_ffmpeg_dll.sh -t probe_vaapi --skip-src-archive; \
+    for prefix in "${FFMPEG_PROBE_NVENC_PREFIX}" "${FFMPEG_PROBE_VAAPI_PREFIX}"; do \
+        test -f "${prefix}/lib/libavcodec.a"; \
+        test -f "${prefix}/share/licenses/ffmpeg/COPYING.LGPLv3"; \
+        test -f "${prefix}/share/licenses/ffmpeg/COPYING.GPLv3"; \
+    done; \
+    find /opt/ffmpeg-build/src /tmp/build_scripts -depth -delete
+
+# VulkanのXlib宣言と、QSVEncが参照するVA-APIのX11ヘッダーを補う。
+# リンクではPKG_CONFIG_PATHにある新しいlibvaを優先する。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libx11-dev libva-dev patchelf \
+    && apt-get clean \
+    && find /var/lib/apt/lists -mindepth 1 -depth -delete
+
+WORKDIR /work

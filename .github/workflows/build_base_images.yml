@@ -1,0 +1,53 @@
+name: Build Base Docker Images
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-base:
+    runs-on: ubuntu-latest
+    env:
+      IMAGE_REPO: ghcr.io/${{ github.repository_owner }}/gpu_encoder_info-build
+      BUILD_SCRIPTS_REPO: https://github.com/rigaya/build_scripts.git
+      BUILD_SCRIPTS_REF: refs/heads/master
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Resolve build_scripts revision
+        id: build-scripts
+        run: |
+          set -euo pipefail
+          revision=$(git ls-remote --exit-code "$BUILD_SCRIPTS_REPO" "$BUILD_SCRIPTS_REF" | cut -f1)
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push base image
+        uses: docker/build-push-action@v7
+        with:
+          context: ./docker
+          file: docker/docker_ubuntu2004
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE_REPO }}:ubuntu2004_cuda11
+          build-args: |
+            BUILD_SCRIPTS_REPO=${{ env.BUILD_SCRIPTS_REPO }}
+            BUILD_SCRIPTS_REF=${{ env.BUILD_SCRIPTS_REF }}
+            BUILD_SCRIPTS_REV=${{ steps.build-scripts.outputs.revision }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
