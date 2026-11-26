@@ -132,7 +132,14 @@ std::string describe_failure(std::string_view reason, const json& failure) {
         if (!detail.empty()) detail += "!";
         detail += symbol;
     }
-    if (detail.empty()) detail = str("message");
+    const auto message = str("message");
+    const auto required_by = message.find(" (required by ");
+    if (reason == "library_load_failed" && !detail.empty() && required_by != std::string::npos
+        && message.rfind(detail + " に ", 0) == 0) {
+        text = "ライブラリの版が古い";
+        detail = message.substr(0, required_by);
+    }
+    if (detail.empty()) detail = message;
     if (!detail.empty()) {
         for (char& c : detail) {
             if (c == '\r' || c == '\n') c = ' ';

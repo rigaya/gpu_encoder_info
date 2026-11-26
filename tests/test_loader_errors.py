@@ -12,6 +12,7 @@ import tempfile
 
 SONAME = "libgpu_encoder_info_loader_test.so.1"
 SYMBOL = "gpu_encoder_info_test_symbol"
+REQUIRED_VERSION = "GPU_PROBE_2.0"
 PCI_BDF = "0000:01:00.0"
 
 
@@ -45,7 +46,17 @@ def make_fixtures(root):
     shutil.copy2(missing_library, missing_symbol)
     source.write_text("int other_symbol(void) { return 0; }\n", encoding="ascii")
     compiler("-fPIC", "-shared", f"-Wl,-soname,{SONAME}", source, "-o", missing_symbol.parent / SONAME)
-    return missing_library, missing_symbol
+    versioned = root / "missing version (loader)" / "nvencc-probe"
+    versioned.parent.mkdir()
+    source.write_text(f"int {SYMBOL}(void) {{ return 0; }}\n", encoding="ascii")
+    version_map = root / "versions.map"
+    version_map.write_text(f"{REQUIRED_VERSION} {{ global: {SYMBOL}; local: *; }};\n", encoding="ascii")
+    compiler("-fPIC", "-shared", f"-Wl,-soname,{SONAME}", f"-Wl,--version-script={version_map}", source, "-o", library)
+    compiler(main, library, "-Wl,-z,now", "-Wl,-rpath,$ORIGIN", "-o", versioned)
+    version_map.write_text(f"GPU_PROBE_1.0 {{ global: {SYMBOL}; local: *; }};\n", encoding="ascii")
+    compiler("-fPIC", "-shared", f"-Wl,-soname,{SONAME}", f"-Wl,--version-script={version_map}",
+             source, "-o", versioned.parent / SONAME)
+    return missing_library, missing_symbol, versioned
 
 
 def make_script(path, body):
@@ -58,11 +69,12 @@ def run(args, env):
     return subprocess.run(args, env=env, capture_output=True, text=True, timeout=30, check=False)
 
 
+def parent_args(parent, sysfs, child):
+    return [parent, "--sysfs-root", sysfs, "--dev-root", sysfs.parent / "dev", "--probe-dir", child.parent]
+
+
 def parent_report(parent, sysfs, child, env, inventory_only):
-    args = [
-        parent, "--json", "--sysfs-root", sysfs, "--dev-root", sysfs.parent / "dev",
-        "--probe-dir", child.parent,
-    ]
+    args = parent_args(parent, sysfs, child) + ["--json"]
     if inventory_only:
         args.append("--inventory-only")
     report = run(args, env)
@@ -77,9 +89,9 @@ def parent_report(parent, sysfs, child, env, inventory_only):
     return result, gpu
 
 
-def check_failure(parent, sysfs, child, env, reason, diagnostic, module=None, symbol=None):
+def check_failure(parent, sysfs, child, env, reason, diagnostic, module=None, symbol=None, message=None, exit_codes=(127,)):
     direct = run([child, "--probe-inventory"], env)
-    assert direct.returncode == 127 and diagnostic in direct.stderr, direct
+    assert direct.returncode in exit_codes and diagnostic in direct.stderr, direct
     result, gpu = parent_report(parent, sysfs, child, env, inventory_only=False)
     cuda, = (item for item in result["diagnostics"] if item["source"] == "cuda")
     encoder = gpu["encoders"]["nvenc"]["backends"]["nvenc"]
@@ -87,9 +99,12 @@ def check_failure(parent, sysfs, child, env, reason, diagnostic, module=None, sy
     for failure in (cuda, encoder["failure"]):
         assert failure["reason"] == reason, failure
         assert failure["module"] == module and failure["symbol"] == symbol, failure
-        assert failure["exit_code"] == 127 and failure["signal"] is None, failure
+        assert failure["exit_code"] == direct.returncode and failure["signal"] is None, failure
         assert failure["stderr_tail"] == direct.stderr and not failure["stderr_truncated"], failure
-    print(f"{reason}: {module or '-'} {symbol or '-'}")
+        if message is not None:
+            assert failure["message"] == message, failure
+    detail = message or f"{module or '-'} {symbol or '-'}"
+    print(f"{reason}: {detail}")
 
 
 def main():
@@ -109,11 +124,17 @@ def main():
         root = Path(tmp)
         sysfs = root / "sys"
         create_sysfs(sysfs)
-        missing_library, missing_symbol = make_fixtures(root)
+        missing_library, missing_symbol, missing_version = make_fixtures(root)
         check_failure(parent, sysfs, missing_library, env, "library_missing",
                       "error while loading shared libraries", module=SONAME)
         check_failure(parent, sysfs, missing_symbol, env, "symbol_missing",
                       "symbol lookup error", module=str(missing_symbol), symbol=SYMBOL)
+        version_detail = f"{SONAME} に {REQUIRED_VERSION} がない"
+        check_failure(parent, sysfs, missing_version, env, "library_load_failed",
+                      f"version `{REQUIRED_VERSION}' not found", module=SONAME,
+                      message=f"{version_detail} (required by {missing_version})", exit_codes=(1, 127))
+        human = run(parent_args(parent, sysfs, missing_version), env)
+        assert human.returncode == 0 and f"ライブラリの版が古い ({version_detail})" in human.stdout, human
 
         ordinary_exit = root / "ordinary exit" / "nvencc-probe"
         make_script(ordinary_exit, "echo 'probe failed' >&2\nexit 127\n")

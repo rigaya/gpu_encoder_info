@@ -211,7 +211,7 @@ struct NativeResult {
     }
 };
 
-Json failure_json(const char* reason, const char* message, const Capture& capture, const NativeResult& native = {}) {
+Json failure_json(const char* reason, std::string_view message, const Capture& capture, const NativeResult& native = {}) {
     // ドライバーの標準エラーに不正な文字列が混ざっても、親のJSON出力を維持する。
     auto log = capture.log_tail.empty() ? Json(nullptr)
         : Json::parse(Json(capture.log_tail).dump(-1, ' ', false, Json::error_handler_t::replace));
@@ -234,8 +234,8 @@ std::string_view loader_detail(std::string_view line, std::string_view category)
 }
 
 Json linux_loader_failure(const Capture& capture, const NativeResult& native) {
-    // glibcのローダーが診断を出して終了する場合に限り、子のstderrから欠落した名前を取得する。
-    if (native.exit_code != 127 || !capture.terminal.is_null()) return {};
+    // glibcのローダーが診断を出して終了する場合に限り、子のstderrから不足している依存を特定する。
+    if ((native.exit_code != 1 && native.exit_code != 127) || !capture.terminal.is_null()) return {};
     constexpr std::string_view library_suffix = ": cannot open shared object file";
     constexpr std::string_view undefined_symbol = "undefined symbol: ";
     constexpr std::string_view symbol_separator = ": undefined symbol: ";
@@ -246,6 +246,32 @@ Json linux_loader_failure(const Capture& capture, const NativeResult& native) {
         auto line = tail.substr(previous_line == std::string_view::npos ? 0 : previous_line + 1);
         tail = tail.substr(0, previous_line == std::string_view::npos ? 0 : previous_line);
         if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+
+        constexpr std::string_view version_prefix = ": version `";
+        constexpr std::string_view required_by = "' not found (required by ";
+        const auto version_start = line.find(version_prefix);
+        if (version_start != std::string_view::npos && line.back() == ')') {
+            const auto request = line.substr(version_start + version_prefix.size());
+            const auto delimiter = request.find(required_by);
+            if (delimiter != std::string_view::npos && delimiter > 0 && delimiter + required_by.size() + 1 < request.size()) {
+                const auto location = line.substr(0, version_start);
+                const auto separator = location.rfind(": ");
+                const auto library_path = separator == std::string_view::npos ? location : location.substr(separator + 2);
+                const auto slash = library_path.rfind('/');
+                const auto module = slash == std::string_view::npos ? library_path : library_path.substr(slash + 1);
+                if (!module.empty()) {
+                    const auto version = request.substr(0, delimiter);
+                    const auto message = std::string(module) + " に " + std::string(version)
+                        + " がない (required by " + std::string(request.substr(delimiter + required_by.size()));
+                    auto failure = failure_json("library_load_failed", message, capture, native);
+                    failure["module"] = module;
+                    return failure;
+                }
+            }
+        }
+
+        // 版不足の終了コードはglibcの環境によって1の場合がある。従来の2分類は127に限る。
+        if (native.exit_code != 127) continue;
 
         const auto library = loader_detail(line, "error while loading shared libraries: ");
         const auto suffix = library.find(library_suffix);
