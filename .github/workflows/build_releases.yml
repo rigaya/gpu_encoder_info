@@ -206,7 +206,7 @@ jobs:
           $base = 'https://github.com/rigaya/ffmpeg_dlls_for_hwenc/releases/download'
           $ffmpeg = Join-Path $env:RUNNER_TEMP 'ffmpeg_lgpl.7z'
           $headers = Join-Path $env:RUNNER_TEMP 'hwenc_headers.7z'
-          curl.exe -fsSL --retry 3 -o $ffmpeg "$base/20260812/ffmpeg_dlls_for_hwenc_20260812.7z"
+          curl.exe -fsSL --retry 3 -o $ffmpeg "$base/20261124/ffmpeg_dlls_for_hwenc_20261124.7z"
           if ($LASTEXITCODE -ne 0) { throw 'Could not download FFmpeg' }
           curl.exe -fsSL --retry 3 -o $headers "$base/20250830/hwenc_headers_20260411.7z"
           if ($LASTEXITCODE -ne 0) { throw 'Could not download hwenc_headers' }
