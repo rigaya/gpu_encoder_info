@@ -60,7 +60,7 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <Target Name="GenerateBuildVersion" BeforeTargets="ClCompile">
     <PropertyGroup>
-      <ProjectVersion>$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('$(ProjectDir)meson.build')), "version:[ ]*'([0-9]+\.[0-9]+\.[0-9]+)'").Groups[1].Value)</ProjectVersion>
+      <ProjectVersion>$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('$(ProjectDir)meson.build')), "version:[ ]*'([0-9]+\.[0-9]+)'").Groups[1].Value)</ProjectVersion>
       <GitSha>unknown</GitSha>
     </PropertyGroup>
     <Error Condition="'$(ProjectVersion)' == ''" Text="Could not read the version from meson.build." />

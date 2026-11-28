@@ -46,8 +46,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          version=$(sed -nE "s/^project\(.*version: *'([0-9]+\.[0-9]+\.[0-9]+)'.*/\1/p" meson.build)
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Invalid version in meson.build.' >&2; exit 1; }
+          version=$(sed -nE "s/^project\(.*version: *'([0-9]+\.[0-9]+)'.*/\1/p" meson.build)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+$ ]] || { echo 'Invalid version in meson.build.' >&2; exit 1; }
           release_sha=$(git rev-parse HEAD)
           [[ "$release_sha" == "$(git rev-parse "$GITHUB_SHA^{commit}")" ]]
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then

@@ -1,4 +1,4 @@
-project('gpu_encoder_info', 'cpp', version: '0.1.0', default_options: ['cpp_std=c++17', 'warning_level=2'])
+project('gpu_encoder_info', 'cpp', version: '0.00', default_options: ['cpp_std=c++17', 'warning_level=2'])
 
 git = find_program('git', required: false)
 git_sha = 'unknown'
