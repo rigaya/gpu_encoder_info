@@ -51,6 +51,7 @@ RUN git clone --depth 1 --branch "${OPENCL_HEADERS_VERSION}" \
     && find /tmp/opencl-headers -depth -delete
 
 # 診断子のVulkan 1.3宣言と、親のXe/i915 VRAM照会に必要なUAPIヘッダーを補う。
+# xe_drm.hはlibdrmの配布物に含まれず、raw.githubusercontent.comはCIで429になったため、kernel.orgから取得する。
 ARG VULKAN_HEADERS_VERSION=v1.4.321
 ARG LIBDRM_HEADERS_VERSION=2.4.124
 RUN git clone --depth 1 --branch "${VULKAN_HEADERS_VERSION}" \
@@ -64,7 +65,7 @@ RUN git clone --depth 1 --branch "${VULKAN_HEADERS_VERSION}" \
         "libdrm-${LIBDRM_HEADERS_VERSION}/include/drm/drm_mode.h" \
         "libdrm-${LIBDRM_HEADERS_VERSION}/include/drm/amdgpu_drm.h" \
         "libdrm-${LIBDRM_HEADERS_VERSION}/include/drm/i915_drm.h" \
-    && curl -fsSL https://raw.githubusercontent.com/torvalds/linux/v6.12/include/uapi/drm/xe_drm.h \
+    && curl -fsSL --retry 3 "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/include/uapi/drm/xe_drm.h?h=v6.12" \
         -o /usr/local/include/drm/xe_drm.h \
     && rm -f /tmp/libdrm.tar.xz
 
