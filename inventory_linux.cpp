@@ -5,10 +5,14 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <fstream>
+#include <linux/capability.h>
 #include <map>
+#include <memory>
 #include <sys/ioctl.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <vector>
 
@@ -153,17 +157,32 @@ struct RenderFd {
 struct MemoryQuery {
     std::optional<uint64_t> total;
     int error = 0;
+    std::optional<uint64_t> used = std::nullopt;
 };
+
+bool can_query_intel_usage() {
+    __user_cap_header_struct header = {_LINUX_CAPABILITY_VERSION_3, 0};
+    __user_cap_data_struct caps[_LINUX_CAPABILITY_U32S_3] = {};
+    if (syscall(SYS_capget, &header, caps) != 0) return false;
+    const auto effective = [&](unsigned cap) {
+        return (caps[CAP_TO_INDEX(cap)].effective & CAP_TO_MASK(cap)) != 0;
+    };
+#ifdef CAP_PERFMON
+    if (effective(CAP_PERFMON)) return true;
+#endif
+    return effective(CAP_SYS_ADMIN);
+}
 
 constexpr size_t max_query_bytes = 1024 * 1024;
 
-template<class Region, class MemoryClass, class Size>
+template<class Region, class MemoryClass, class Size, class Used>
 MemoryQuery sum_regions(const std::vector<unsigned char>& data, size_t offset, uint32_t count,
-                        uint16_t memory_class, MemoryClass region_class, Size size) {
+                        uint16_t memory_class, MemoryClass region_class, Size size, Used used_size) {
     if (offset > data.size() || count > (data.size() - offset) / sizeof(Region)) {
         return {std::nullopt, EPROTO};
     }
     std::optional<uint64_t> total;
+    std::optional<uint64_t> used = 0;
     for (size_t i = 0; i < count; ++i) {
         Region region = {};
         std::memcpy(&region, data.data() + offset + i * sizeof(region), sizeof(region));
@@ -171,8 +190,16 @@ MemoryQuery sum_regions(const std::vector<unsigned char>& data, size_t offset, u
         const uint64_t value = size(region);
         if (value > UINT64_MAX - total.value_or(0)) return {std::nullopt, EOVERFLOW};
         total = total.value_or(0) + value;
+        const auto region_used = used_size(region);
+        if (used && region_used && *region_used <= value) {
+            *used += *region_used;
+        } else {
+            used.reset();
+        }
     }
-    return {total, 0};
+    // 権限に応じて使用量を隠すカーネルでは、未使用と区別できない。
+    if (!total || (used == 0 && !can_query_intel_usage())) used.reset();
+    return {total, 0, used};
 }
 
 MemoryQuery intel_memory(int fd, const std::string& driver) {
@@ -193,7 +220,8 @@ MemoryQuery intel_memory(int fd, const std::string& driver) {
         std::memcpy(&header, data.data(), sizeof(header));
         return sum_regions<drm_xe_mem_region>(data, offsetof(drm_xe_query_mem_regions, mem_regions),
             header.num_mem_regions, DRM_XE_MEM_REGION_CLASS_VRAM,
-            [](const auto& r) { return r.mem_class; }, [](const auto& r) { return r.total_size; });
+            [](const auto& r) { return r.mem_class; }, [](const auto& r) { return r.total_size; },
+            [](const auto& r) { return std::optional<uint64_t>(r.used); });
 #endif
     } else {
 #ifdef DRM_I915_QUERY_MEMORY_REGIONS
@@ -217,7 +245,19 @@ MemoryQuery intel_memory(int fd, const std::string& driver) {
         std::memcpy(&header, data.data(), sizeof(header));
         return sum_regions<drm_i915_memory_region_info>(data, offsetof(drm_i915_query_memory_regions, regions),
             header.num_regions, I915_MEMORY_CLASS_DEVICE,
-            [](const auto& r) { return r.region.memory_class; }, [](const auto& r) { return r.probed_size; });
+            [](const auto& r) { return r.region.memory_class; }, [](const auto& r) { return r.probed_size; },
+            [](const auto& r) -> std::optional<uint64_t> {
+                if (r.unallocated_size > r.probed_size) return std::nullopt;
+                // 古いカーネルでは空き容量が常に総容量と一致する。
+                if (r.unallocated_size == r.probed_size) {
+#ifdef I915_GEM_CREATE_EXT_FLAG_NEEDS_CPU_ACCESS
+                    if (r.probed_cpu_visible_size == 0) return std::nullopt;
+#else
+                    return std::nullopt;
+#endif
+                }
+                return r.probed_size - r.unallocated_size;
+            });
 #endif
     }
     return {std::nullopt, ENOTSUP};
@@ -268,9 +308,16 @@ void identify_render(const PciDevice& device, const fs::path& sysfs, const fs::p
     id["drm_minor"] = minor(info.st_rdev);
 }
 
+void set_vram_usage(json& vram, uint64_t bytes, const char* source) {
+    vram["used_bytes"] = bytes;
+    vram["usage_source"] = source;
+}
+
 void linux_memory(const PciDevice& device, int fd, json& vram, json& diagnostics) {
     if (device.vendor == 0x1002 && device.driver == "amdgpu") {
         const auto bytes = read_number(device.sysfs / "mem_info_vram_total");
+        const auto used = read_number(device.sysfs / "mem_info_vram_used");
+        if (used) set_vram_usage(vram, *used, "amdgpu");
         int error = 0;
         const auto uma = amd_uma(fd, error);
         if (bytes) {
@@ -299,6 +346,44 @@ void linux_memory(const PciDevice& device, int fd, json& vram, json& diagnostics
         if (info.total) {
             vram["dedicated_bytes"] = *info.total;
             vram["source"] = device.driver;
+        }
+        if (info.used) set_vram_usage(vram, *info.used, device.driver.c_str());
+    }
+}
+
+void nvidia_memory_usage(json& gpus) {
+    const auto is_nvidia = [](const auto& g) { return g.at("vendor") == "nvidia"; };
+    if (std::none_of(gpus.begin(), gpus.end(), is_nvidia)) return;
+
+    // NVMLを任意の実行時依存とし、CUDAコンテキストを作らずに物理GPUの使用量を得る。
+    const auto close_library = [](void* handle) { dlclose(handle); };
+    const std::unique_ptr<void, decltype(close_library)> nvml(dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL), close_library);
+    if (!nvml) return;
+
+    struct NvmlDevice;
+    struct NvmlMemory {
+        unsigned long long total, free, used;
+    };
+    const auto init = reinterpret_cast<int (*)()>(dlsym(nvml.get(), "nvmlInit_v2"));
+    const auto shutdown = reinterpret_cast<int (*)()>(dlsym(nvml.get(), "nvmlShutdown"));
+    const auto device_from_pci = reinterpret_cast<int (*)(const char*, NvmlDevice**)>(
+        dlsym(nvml.get(), "nvmlDeviceGetHandleByPciBusId_v2"));
+    const auto memory_info = reinterpret_cast<int (*)(NvmlDevice*, NvmlMemory*)>(
+        dlsym(nvml.get(), "nvmlDeviceGetMemoryInfo"));
+    if (!init || !shutdown || !device_from_pci || !memory_info || init() != 0) return;
+    struct Session {
+        int (*shutdown)();
+        ~Session() { shutdown(); }
+    } session{shutdown};
+
+    for (auto& g : gpus) {
+        if (!is_nvidia(g) || g.at("vram").at("kind") == "uma") continue;
+        const auto& bdf = g.at("identity").at("pci_bdf").get_ref<const std::string&>();
+        NvmlDevice* device = nullptr;
+        NvmlMemory memory = {};
+        if (device_from_pci(bdf.c_str(), &device) == 0 && memory_info(device, &memory) == 0
+            && memory.total > 0 && memory.used <= memory.total) {
+            set_vram_usage(g["vram"], memory.used, "nvml");
         }
     }
 }
@@ -414,7 +499,7 @@ void inventory_linux(json& gpus, json& diagnostics, json& probes, std::string& s
         RenderFd fd;
         identify_render(device, sysfs, dev, identity, diagnostics, fd);
         json vram = {{"kind", "unknown"}, {"dedicated_bytes", nullptr}, {"shared_bytes", nullptr},
-            {"reserved_bytes", nullptr}, {"source", nullptr}};
+            {"reserved_bytes", nullptr}, {"source", nullptr}, {"used_bytes", nullptr}, {"usage_source", nullptr}};
         linux_memory(device, fd.value, vram, diagnostics);
         gpus.push_back({
             {"name", name == names.end() ? fallback_name(device) : name->second},
@@ -425,6 +510,7 @@ void inventory_linux(json& gpus, json& diagnostics, json& probes, std::string& s
         });
     }
     cuda_inventory(gpus, diagnostics, probes, probe_dir, timeout);
+    nvidia_memory_usage(gpus);
 
     std::error_code error;
     if (sysfs == "/sys" && fs::exists(dev / "dxg", error)) {

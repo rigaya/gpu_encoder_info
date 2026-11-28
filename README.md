@@ -10,7 +10,10 @@ Shows which GPUs can encode H.264 / HEVC / AV1 with NVEnc, QSVEnc and VCEEnc.
 Extract all files into the same folder and run `gpu_encoder_info`.
 
 - `--json` ... Output in JSON.
+- `--inventory-only` ... GPU一覧とVRAM容量・使用量を表示する。
 - `--encode-test` ... Check by actually encoding a few frames.
+
+VRAM使用量はGPUごとに出力し、UMAでは取得できる予約VRAMを対象とします。JSONでは使用量（バイト単位）を`vram.used_bytes`、取得元を`vram.usage_source`に格納します。ドライバーや権限により取得できない場合は`null`になります。
 
 ## Requirements
 Windows 10/11 x64, or Linux x64 (glibc 2.29 or later).

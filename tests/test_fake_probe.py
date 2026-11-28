@@ -146,6 +146,29 @@ def create_sysfs(sysfs, gpu_rows):
             (node / field).write_text(f"0x{value:x}\n", encoding="ascii")
 
 
+def check_vram_usage(parent, runtime, amd):
+    sysfs = runtime / "vram-sysfs"
+    create_sysfs(sysfs, [("amd", amd)])
+    node = sysfs / "bus" / "pci" / "devices" / amd["bdf"]
+    (node / "driver").symlink_to("/bus/pci/drivers/amdgpu")
+    (node / "mem_info_vram_total").write_text("8589934592\n", encoding="ascii")
+    used = node / "mem_info_vram_used"
+    args = ["--inventory-only", "--sysfs-root", str(sysfs)]
+    for value, expected, label in [
+        (None, None, "unknown"),
+        ("unavailable", None, "unknown"),
+        ("0", 0, "0.0 MiB"),
+        ("2147483648", 2147483648, "2.0 GiB"),
+    ]:
+        if value is not None:
+            used.write_text(value + "\n", encoding="ascii")
+        gpu, = json.loads(run(parent, args + ["--json"]))["gpus"]
+        assert gpu["vram"]["used_bytes"] == expected, gpu
+        assert gpu["vram"]["usage_source"] == ("amdgpu" if expected is not None else None), gpu
+        assert f", used {label}\n" in run(parent, args)
+    print("VRAM usage reports bytes, zero and unavailable values correctly")
+
+
 def execute(parent, fake, runtime, name, configured, gpu_rows, windows,
             render_text=False, inventory_only=False, pci_ids=None, encode_test=True):
     stage = runtime / name
@@ -388,8 +411,8 @@ def main():
         assert len(gpu_rows) == 3 and {vendor for vendor, _ in gpu_rows} == set(VENDORS), inventory
     else:
         gpu_rows = [
-            ("nvidia", target("0000:01:00.0", 31)),
-            ("nvidia", target("0000:02:00.0", 93)),
+            ("nvidia", target("abcd:01:00.0", 31)),
+            ("nvidia", target("abcd:02:00.0", 93)),
             ("intel", target("0000:04:00.0", 71)),
             ("amd", target("0000:0f:00.0", 91)),
         ]
@@ -401,6 +424,7 @@ def main():
         check_capabilities(parent, fake, runtime, gpu_rows, windows)
         check_unmatched(parent, fake, runtime, amd, windows)
         if not windows:
+            check_vram_usage(parent, runtime, amd)
             intel = next(info for vendor, info in gpu_rows if vendor == "intel")
             check_auto_indices(parent, fake, runtime, intel)
         configurations = {}

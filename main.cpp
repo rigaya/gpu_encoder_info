@@ -99,7 +99,10 @@ tstring describe_vram(const json& vram) {
         return device.is_null() ? _T("unknown") : _T("unknown type, device total ") + capacity(device);
     }();
     const auto source = vram.value("source", json(nullptr));
-    return source.is_string() ? value + _T(" (") + from_utf8(source.get_ref<const std::string&>()) + _T(")") : value;
+    auto description = source.is_string() ? value + _T(" (") + from_utf8(source.get_ref<const std::string&>()) + _T(")") : value;
+    const auto& used = vram.at("used_bytes");
+    description += used.is_null() ? _T(", used unknown") : _T(", used ") + capacity(used);
+    return description;
 }
 
 const TCHAR* status_label(std::string_view status) {

@@ -356,15 +356,45 @@ bool list_pnp(std::vector<Adapter>& adapters, json& diagnostics, std::string& st
     }
 }
 
+std::optional<uint64_t> dedicated_memory_usage(const Adapter& entry) {
+    if (!entry.luid || entry.dedicated.value_or(0) == 0) return std::nullopt;
+
+    // LUIDに対応するGPU全体の統計から、専用セグメントに常駐するバイト数を合計する。
+    D3DKMT_QUERYSTATISTICS query = {};
+    query.AdapterLuid = *entry.luid;
+    query.Type = D3DKMT_QUERYSTATISTICS_ADAPTER;
+    if (D3DKMTQueryStatistics(&query) != 0) return std::nullopt;
+    const auto count = query.QueryResult.AdapterInformation.NbSegments;
+    std::optional<uint64_t> used;
+    query.Type = D3DKMT_QUERYSTATISTICS_SEGMENT;
+    for (ULONG i = 0; i < count; ++i) {
+        query.QuerySegment.SegmentId = i;
+        query.QueryResult = {};
+        if (D3DKMTQueryStatistics(&query) != 0) return std::nullopt;
+        const auto& segment = query.QueryResult.SegmentInformation;
+        if (segment.Aperture) continue;
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_9)
+        if (segment.SegmentProperties.SystemMemory && !segment.SegmentProperties.PopulatedByReservedDDRByFirmware) continue;
+#endif
+        const auto sum = used.value_or(0);
+        if (segment.BytesResident > UINT64_MAX - sum) return std::nullopt;
+        used = sum + segment.BytesResident;
+    }
+    return used;
+}
+
 json adapter_json(const Adapter& entry) {
     const bool uma = entry.integrated == true;
     const bool discrete = entry.integrated == false;
+    const auto used = dedicated_memory_usage(entry);
     json memory = {
         {"kind", uma ? "uma" : discrete ? "discrete" : "unknown"},
         {"dedicated_bytes", discrete ? optional_value(entry.dedicated) : json(nullptr)},
         {"shared_bytes", optional_value(entry.shared)},
         {"reserved_bytes", uma ? optional_value(entry.dedicated) : json(nullptr)},
-        {"source", entry.source == "pnp" ? json(nullptr) : json(entry.source)}
+        {"source", entry.source == "pnp" ? json(nullptr) : json(entry.source)},
+        {"used_bytes", optional_value(used)},
+        {"usage_source", used ? json("d3dkmt") : json(nullptr)}
     };
     if (entry.integrated) memory["kind_source"] = "dxcore";
     if (!entry.integrated && entry.dedicated) memory["reported_dedicated_bytes"] = *entry.dedicated;

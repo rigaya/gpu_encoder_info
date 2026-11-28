@@ -24,6 +24,7 @@ if host_machine.system() == 'windows'
   args += ['-DUNICODE', '-D_UNICODE']
 else
   sources += 'inventory_linux.cpp'
+  deps += cpp.find_library('dl')
   link_args += ['-static-libstdc++', '-static-libgcc']
 endif
 
