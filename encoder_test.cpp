@@ -366,6 +366,7 @@ void test_encoders(Json& gpus, Json& probe_devices, const fs::path& probeDir, st
 
             const auto path = probeDir / (std::string(encoder.executable) + executable_suffix);
             auto backends = Json::object();
+            const Json* nvenc_device = nullptr;
             std::vector<Selection> selections;
             std::vector<const ProbeResult*> listings;
             for (const auto* backend : encoder.backends) {
@@ -380,6 +381,13 @@ void test_encoders(Json& gpus, Json& probe_devices, const fs::path& probeDir, st
                 auto selection = !listing.terminal.is_null() && listing.terminal.at("backend") != backend
                     ? Selection{nullptr, failure("protocol_error", "The device list has an unexpected backend.")}
                     : select_device(listing, known[i], known, encode_test);
+                if (std::string_view(encoder.name) == "nvenc") {
+                    nvenc_device = selection.device;
+                    if (!nvenc_device && encode_test && !listing.terminal.is_null() && listing.terminal.at("backend") == backend) {
+                        // エンコード試験の対象外でも、一意に照合できたGPUの情報は表示する。
+                        nvenc_device = select_device(listing, known[i], known, false).device;
+                    }
+                }
                 // PCI IDだけの表示名は、一意に照合できた子の最初の有効な名前で補う。
                 if (text_value(gpu, "name_source") == "pci_id" && !selection.name.empty()) {
                     gpu["name"] = selection.name;
@@ -395,6 +403,12 @@ void test_encoders(Json& gpus, Json& probe_devices, const fs::path& probeDir, st
             }
 
             summary = {{"status", backends.at(encoder.backends.front()).at("status")}, {"backends", std::move(backends)}};
+            if (std::string_view(encoder.name) == "nvenc") {
+                for (const auto* key : {"cuda_compute_capability", "driver_version"}) {
+                    const auto value = nvenc_device ? text_value(*nvenc_device, key) : std::string_view{};
+                    summary[key] = value.empty() ? Json(nullptr) : Json(value);
+                }
+            }
             if (!encode_test) {
                 // 既定の照会は各明示バックエンドの結果を表示し、autoの選択は推測しない。
                 const auto& results = summary.at("backends");

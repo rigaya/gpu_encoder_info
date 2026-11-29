@@ -221,6 +221,7 @@ def check_baseline(parent, fake, runtime, gpu_rows, windows):
             continue
         if vendor == "nvidia" and info["index"] == 31:
             info["actions"] = {"nvenc": dict(zip(CODECS, ("crash", "timeout", "library_missing")))}
+            info.update(cuda_compute_capability="8.9", driver_version="617.04")
         elif vendor == "nvidia":
             info["actions"] = {"nvenc": {"hevc": "mismatch", "av1": "unknown"}}
         elif vendor == "intel":
@@ -251,6 +252,9 @@ def check_baseline(parent, fake, runtime, gpu_rows, windows):
         row = by_bdf[info["bdf"]]
         assert row["vendor"] == vendor, row
         result = backend(row)
+        if vendor == "nvidia":
+            assert result["cuda_compute_capability"] == info.get("cuda_compute_capability"), result
+            assert result["driver_version"] == info.get("driver_version"), result
         selected = result["backends"][NATIVE[vendor]]
         if vendor == "amd":
             assert result["status"] == selected["status"] == "failed", row
@@ -373,6 +377,10 @@ def check_capabilities(parent, fake, runtime, gpu_rows, windows):
     for gpu in report["gpus"]:
         result = backend(gpu)
         assert "auto_result" not in result and "auto" not in result, result
+        if gpu["vendor"] == "nvidia":
+            info = next(info for _, info in gpu_rows if info["bdf"] == gpu["identity"]["pci_bdf"])
+            assert result["cuda_compute_capability"] == info.get("cuda_compute_capability"), result
+            assert result["driver_version"] == info.get("driver_version"), result
         for name, details in result["backends"].items():
             assert listed[(CHILDREN[gpu["vendor"]], name)] == 1, entries
             assert details["target_verified"] is True, details
@@ -391,6 +399,17 @@ def check_capabilities(parent, fake, runtime, gpu_rows, windows):
     assert not any(entry["event"] == "report" for entry in entries), entries
     result = backend(next(gpu for gpu in report["gpus"] if gpu["vendor"] == "amd"))
     assert result["backends"]["amf"]["failure"]["reason"] == "device_not_visible", result
+
+    nvidia = next(info for vendor, info in gpu_rows if vendor == "nvidia")
+    hidden = dict(nvidia, encode=None, encode_test_visible=False)
+    report, _, entries, _ = execute(
+        parent, fake, runtime, "nvenc-encode-hidden", {"nvidia": {"targets": [hidden]}}, [("nvidia", nvidia)], windows
+    )
+    assert not any(entry["event"] == "report" for entry in entries), entries
+    result = backend(next(gpu for gpu in report["gpus"] if gpu["vendor"] == "nvidia"))
+    assert result["backends"]["nvenc"]["failure"]["reason"] == "device_not_visible", result
+    assert result["cuda_compute_capability"] == nvidia["cuda_compute_capability"], result
+    assert result["driver_version"] == nvidia["driver_version"], result
 
 
 def main():

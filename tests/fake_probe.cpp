@@ -119,7 +119,9 @@ int entry(int argc, char** argv) {
             auto row = device(target, device_index(target, backend));
             row["encode"] = target.value("encode", json{{"h264", true}, {"hevc", true}, {"av1", false}});
             row["encode_failure"] = row["encode"].is_null() ? failure("session_open_failed") : json(nullptr);
-            if (target.contains("encode_test_visible")) row["encode_test_visible"] = target.at("encode_test_visible");
+            for (const auto* key : {"encode_test_visible", "cuda_compute_capability", "driver_version"}) {
+                if (target.contains(key)) row[key] = target.at(key);
+            }
             if (probe.value("identity_unavailable", false)) {
                 row["pci_bdf"] = nullptr;
                 row["luid"] = nullptr;
